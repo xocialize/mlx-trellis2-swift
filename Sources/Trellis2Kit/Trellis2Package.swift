@@ -128,6 +128,21 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
     /// A Pixal3D lane with it is charged `Trellis2Footprint.pixal3dResidentCascadeBF16` (21 GB); stock lanes
     /// keep their fp32 charge.
     public var flowWeightsBF16: Bool?
+    /// The structure gate (AB-T-0754): a structure flatter than `structureGateThreshold` (min/max
+    /// extent, default 0.1) is resampled with a derived seed, up to `structureGateRetries` times
+    /// (default 7), before the SLat flows, instead of rendering a zero-thickness card. nil = on;
+    /// false = off. Deterministic: the same request still gives the same GLB. A reseeded GLB says so
+    /// in `asset.extras.trellis2` (requested seed, seed used, retries), and so does the metrics record.
+    public var structureGate: Bool?
+    public var structureGateThreshold: Double?
+    public var structureGateRetries: Int?
+
+    /// The gate this configuration asks for (nil when switched off).
+    public var resolvedStructureGate: StructureGate? {
+        structureGate == false ? nil
+            : StructureGate(threshold: structureGateThreshold ?? StructureGate.default.threshold,
+                            maxRetries: structureGateRetries ?? StructureGate.default.maxRetries)
+    }
 
     /// Explicit Codable surface: everything except the `matting` closure (which decodes to nil).
     enum CodingKeys: String, CodingKey {
@@ -135,6 +150,7 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
         case steps, seed, texture, decimateFaces, yUpOutput, unwrapBackend, metricsPath
         case slatCfgAttention, texAttention, slatCfgInterval, slatCfgNegEvery, maxHRTokens
         case additionalViewsScope, pixal3dWeightsDir, pixal3dOnly, pixal3dMultiView, flowWeightsBF16
+        case structureGate, structureGateThreshold, structureGateRetries
     }
 
     public init(quant: Quant = .bf16,
@@ -160,7 +176,10 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
                 pixal3dWeightsDir: URL? = nil,
                 pixal3dOnly: Bool? = nil,
                 pixal3dMultiView: Bool? = nil,
-                flowWeightsBF16: Bool? = nil) {
+                flowWeightsBF16: Bool? = nil,
+                structureGate: Bool? = nil,
+                structureGateThreshold: Double? = nil,
+                structureGateRetries: Int? = nil) {
         self.quant = quant
         self.defaultMode = defaultMode
         self.tierCeiling = tierCeiling
@@ -185,6 +204,9 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
         self.pixal3dOnly = pixal3dOnly
         self.pixal3dMultiView = pixal3dMultiView
         self.flowWeightsBF16 = flowWeightsBF16
+        self.structureGate = structureGate
+        self.structureGateThreshold = structureGateThreshold
+        self.structureGateRetries = structureGateRetries
     }
 }
 
@@ -783,11 +805,11 @@ public final class Trellis2Package: ModelPackage {
             },
             slatNegEvery: max(1, configuration.slatCfgNegEvery ?? 1),
             maxHRTokens: configuration.maxHRTokens,
-            seed: options.seed, log: { _ in })
+            seed: options.seed, structureGate: configuration.resolvedStructureGate, log: { _ in })
         try Task.checkCancellation()
 
         let tGlb = Date()
-        let glb = try Self.glbData(baked, options: options)
+        let glb = try Self.glbData(baked, options: options, extras: Self.gateExtras(stageMetrics))
         let glbExportS = -tGlb.timeIntervalSinceNow
         let mesh = Mesh(format: .glb, data: glb,
                         vertexCount: baked.vertices.dim(0), faceCount: baked.faces.dim(0),
@@ -896,11 +918,12 @@ public final class Trellis2Package: ModelPackage {
             slatCfgSDPA: configuration.slatCfgAttention.flatMap { SDPAPrecision(rawValue: $0) } ?? .fp32,
             texSDPA: configuration.texAttention.flatMap { SDPAPrecision(rawValue: $0) } ?? .bf16,
             steps: options.steps, maxHRTokens: configuration.maxHRTokens, seed: options.seed,
+            structureGate: configuration.resolvedStructureGate,
             frame: Pixal3DFrame(rawValue: frameRaw) ?? .front, log: { _ in })
         guard let baked = bakedOpt else { throw PackageError.notLoaded }
         try Task.checkCancellation()
         let tGlb = Date()
-        let glb = try Self.glbData(baked, options: options)
+        let glb = try Self.glbData(baked, options: options, extras: Self.gateExtras(stageMetrics))
         let glbExportS = -tGlb.timeIntervalSinceNow
         let mesh = Mesh(format: .glb, data: glb, vertexCount: baked.vertices.dim(0), faceCount: baked.faces.dim(0),
                         hasVertexColors: false)
@@ -938,7 +961,16 @@ public final class Trellis2Package: ModelPackage {
     // MARK: GLB
 
     /// The response GLB: base colour, plus whichever opt-in maps the request switched on.
-    static func glbData(_ baked: BakedMesh, options: Trellis2RequestOptions) throws -> Data {
+    /// `asset.extras` for a GLB whose structure was reseeded (AB-T-0754); nil otherwise, so an
+    /// ungated or first-try run's GLB is byte-identical to before the gate.
+    static func gateExtras(_ m: Trellis2StageMetrics) -> [String: Any]? {
+        guard m.structureRetries > 0, let used = m.seedUsed else { return nil }
+        return ["trellis2": ["seed": m.seed, "seed_used": used, "structure_gate": m.structureGate,
+                             "structure_retries": m.structureRetries,
+                             "struct_minmax_extent": m.structMinMaxExtent ?? 0]]
+    }
+
+    static func glbData(_ baked: BakedMesh, options: Trellis2RequestOptions, extras: [String: Any]? = nil) throws -> Data {
         let d = baked.detail
         let occlusion: GLTFExport.Occlusion? =
             d.occlusionInMetallicRoughness && options.pbrMaps ? .metallicRoughnessRed
@@ -950,7 +982,7 @@ public final class Trellis2Package: ModelPackage {
             metallicRoughnessRGBA: options.pbrMaps ? baked.mrRGBA.map { ($0, baked.atlasSize, baked.atlasSize) } : nil,
             tangents: d.normalRGBA != nil ? d.tangents : nil,
             normalRGBA: d.normalRGBA.map { ($0, d.normalSize, d.normalSize) },
-            occlusion: occlusion)
+            occlusion: occlusion, extras: extras)
     }
 
     /// Detail-map facts for the metrics record (only written when a map was asked for).

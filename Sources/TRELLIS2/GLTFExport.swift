@@ -58,7 +58,8 @@ public enum GLTFExport {
         metallicRoughnessRGBA: (pixels: [UInt8], width: Int, height: Int)? = nil,
         tangents: MLXArray? = nil,
         normalRGBA: (pixels: [UInt8], width: Int, height: Int)? = nil,
-        occlusion: Occlusion? = nil
+        occlusion: Occlusion? = nil,
+        extras: [String: Any]? = nil   // asset.extras; nil = none (the bytes are unchanged)
     ) throws -> Data {
         let V = positions.dim(0)
         let pos = positions.asType(.float32).asArray(Float.self)   // [V*3]
@@ -184,7 +185,8 @@ public enum GLTFExport {
         var primitive: [String: Any] = ["attributes": attributes, "indices": idxAcc, "mode": 4]
 
         var root: [String: Any] = [
-            "asset": ["version": "2.0", "generator": "TRELLIS2 GLTFExport"],
+            "asset": extras.map { ["version": "2.0", "generator": "TRELLIS2 GLTFExport", "extras": $0] }
+                ?? ["version": "2.0", "generator": "TRELLIS2 GLTFExport"],
             "scene": 0,
             "scenes": [["nodes": [0]]],
             "nodes": [["mesh": 0]],

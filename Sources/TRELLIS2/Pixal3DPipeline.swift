@@ -176,6 +176,7 @@ extension Trellis2Pipeline {
         unwrapBackend: UnwrapBackend = .xatlas,
         slatCfgSDPA: SDPAPrecision = .fp32, texSDPA: SDPAPrecision? = nil, steps: Int = 12,
         maxHRTokens: Int? = nil, remeshRes: Int? = nil, seed: UInt64 = 0,
+        structureGate: StructureGate? = nil,   // nil = off
         frame: Pixal3DFrame = .front, noise: Pixal3DNoise? = nil,
         noiseFn: [String: (MLXArray) -> MLXArray]? = nil,
         topology: (ss: MLXArray?, hr: MLXArray?)? = nil,   // gates: the oracle's coords at the two topology decisions
@@ -216,18 +217,23 @@ extension Trellis2Pipeline {
         TRELLIS2Config.sdpaCastDtype = nil
         let cSS = cond.condition(views, stage: .ss, coords: nil, grid: 16)
         capture?("ss.cond", ["global": cSS.global, "proj": cSS.proj])
-        let ssNoise = noise?.ss ?? SSGrid.noise(resolution: 16, seed: seed)
-        let zs = FlowEulerSampler.sampleSS(model: try pixal3dStructFlow(multiView: mv), noise: ssNoise,
-                                           cond: cSS.global, negCond: zeros5, phases: ssPhases,
-                                           proj: cSS.proj.reshaped([1, -1, cSS.proj.dim(1)]),
-                                           steps: steps, guidanceStrength: 7.5, guidanceRescale: 0.7,
-                                           guidanceInterval: (0.6, 1.0), rescaleT: 5.0)
-        MLX.eval(zs); metrics.ssSampleS = -t.timeIntervalSinceNow
-        t = Date()
-        let coords = topology?.ss ?? ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
-        metrics.ssDecodeS = -t.timeIntervalSinceNow
-        metrics.voxels32 = coords.dim(0)
-        metrics.recordStructurePlanarity(coordsBXYZ: coords.asType(.int32).asArray(Int32.self))
+        // Structure gate (AB-T-0754): off when the caller forces the SS noise or topology (parity gates).
+        let gate = (noise?.ss != nil || topology?.ss != nil) ? nil : structureGate
+        let ssFlowModel = try pixal3dStructFlow(multiView: mv)
+        let ss = StructureGate.run(gate: gate, seed: seed, metrics: &metrics, log: log) { s in
+            var t = Date()
+            let ssNoise = noise?.ss ?? SSGrid.noise(resolution: 16, seed: s)
+            let zs = FlowEulerSampler.sampleSS(model: ssFlowModel, noise: ssNoise,
+                                               cond: cSS.global, negCond: zeros5, phases: ssPhases,
+                                               proj: cSS.proj.reshaped([1, -1, cSS.proj.dim(1)]),
+                                               steps: steps, guidanceStrength: 7.5, guidanceRescale: 0.7,
+                                               guidanceInterval: (0.6, 1.0), rescaleT: 5.0)
+            MLX.eval(zs); let sampleS = -t.timeIntervalSinceNow
+            t = Date()
+            let coords = topology?.ss ?? ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
+            return (zs, coords, sampleS, -t.timeIntervalSinceNow)
+        }
+        let zs = ss.zs, coords = ss.coords, runSeed = ss.seed
         capture?("ss", ["samples": zs, "coords": coords])
         log("  [1] Pixal3D sparse structure: \(coords.dim(0)) voxels @32³ (\(String(format: "%.1f", metrics.ssSampleS + metrics.ssDecodeS))s)")
 
@@ -236,7 +242,7 @@ extension Trellis2Pipeline {
         t = Date()
         let c512 = cond.condition(views, stage: .shape512, coords: coords, grid: 32)
         capture?("shape512.cond", ["global": c512.global, "proj": c512.proj])
-        MLXRandom.seed(seed)
+        MLXRandom.seed(runSeed)
         let lrNoise = noise?.shape512 ?? noiseFn?["shape512"]?(coords) ?? MLXRandom.normal([coords.dim(0), 32])
         let lrSlat = FlowEulerSampler.sampleSLat(
             model: try pixal3dFlow(.shape512(multiView: mv)), noiseFeats: lrNoise, coords: coords,
@@ -278,7 +284,7 @@ extension Trellis2Pipeline {
             t = Date()
             let cHR = cond.condition(views, stage: .shape1024, coords: hrCoords, grid: gridHR)
             capture?("shape1024.cond", ["global": cHR.global, "proj": cHR.proj])
-            MLXRandom.seed(seed &+ 2)
+            MLXRandom.seed(runSeed &+ 2)
             let hrNoise = noise?.shape1024 ?? noiseFn?["shape1024"]?(hrCoords) ?? MLXRandom.normal([hrCoords.dim(0), 32])
             shapeSlat = FlowEulerSampler.sampleSLat(
                 model: try pixal3dFlow(.shape1024(multiView: mv)), noiseFeats: hrNoise, coords: hrCoords,
@@ -309,7 +315,7 @@ extension Trellis2Pipeline {
         var metallicRoughness: MLXArray? = nil
         if texture {
             t = Date()
-            MLXRandom.seed(seed &+ 1)
+            MLXRandom.seed(runSeed &+ 1)
             let texNoise = noise?.tex ?? noiseFn?["tex"]?(hrCoords) ?? MLXRandom.normal([hrCoords.dim(0), 32])
             let texSlat: MLXArray
             if !tier.isCascade && res512Texture == .stockTex512 {

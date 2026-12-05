@@ -189,6 +189,7 @@ public final class Trellis2Pipeline {
                          slatNegEvery: Int = 1,                    // CFG cache: 1 = off (upstream)
                          maxHRTokens: Int? = nil,                  // nil = budget-derived (see [2b])
                          remeshRes: Int? = nil, seed: UInt64 = 0,
+                         structureGate: StructureGate? = nil,      // nil = off (parity tools, golden noise)
                          log: (String) -> Void = { print($0) }) throws -> (mesh: BakedMesh, hrResolution: Int, metrics: Trellis2StageMetrics) {
         // Bound flow residency to this tier's working set.
         releaseFlows(keeping: Self.flowKinds(for: tier))
@@ -220,23 +221,29 @@ public final class Trellis2Pipeline {
 
         // 1) sparse structure: SS sampler → z_s → decode → occupancy coords on the 32³
         //    SLat grid (all tiers: upstream ss_res=32 for '512' and both cascades).
-        var t = Date()
+        //    Under the structure gate (AB-T-0754) a flat structure is resampled with a derived seed
+        //    before any SLat work; `runSeed` is then the seed of the whole run.
         TRELLIS2Config.sdpaCastDtype = nil   // SS: fp32 SDPA, unconditionally
-        let zs = FlowEulerSampler.sampleSS(model: try structFlow(), noise: ssNoise, cond: cond, negCond: negCond, phases: ssPhases,
-                                           steps: steps, guidanceStrength: 7.5, guidanceRescale: 0.7,
-                                           guidanceInterval: (0.6, 1.0), rescaleT: 5.0)
-        MLX.eval(zs); metrics.ssSampleS = -t.timeIntervalSinceNow   // [1a] SS flow sampler
-        t = Date()
-        let coords = ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
-        metrics.ssDecodeS = -t.timeIntervalSinceNow                 // [1b] SS decoder → coords
-        metrics.voxels32 = coords.dim(0)
-        metrics.recordStructurePlanarity(coordsBXYZ: coords.asType(.int32).asArray(Int32.self))
+        let structFlowModel = try structFlow()
+        let ss = StructureGate.run(gate: structureGate, seed: seed, metrics: &metrics, log: log) { s in
+            var t = Date()
+            let noise = s == seed ? ssNoise : SSGrid.noise(resolution: ssNoise.dim(2), channels: ssNoise.dim(1), seed: s)
+            let zs = FlowEulerSampler.sampleSS(model: structFlowModel, noise: noise, cond: cond, negCond: negCond, phases: ssPhases,
+                                               steps: steps, guidanceStrength: 7.5, guidanceRescale: 0.7,
+                                               guidanceInterval: (0.6, 1.0), rescaleT: 5.0)
+            MLX.eval(zs); let sampleS = -t.timeIntervalSinceNow       // [1a] SS flow sampler
+            t = Date()
+            let coords = ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
+            return (zs, coords, sampleS, -t.timeIntervalSinceNow)     // [1b] SS decoder → coords
+        }
+        let coords = ss.coords, runSeed = ss.seed
+        var t = Date()
         log("  [1] sparse structure: \(coords.dim(0)) voxels @32³ (\(String(format: "%.1f", metrics.ssSampleS + metrics.ssDecodeS))s)")
 
         // 2) shape SLat (SDPA per `slatCfgSDPA`; default fp32 — CFG quality). res512: the 512
         //    flow IS the final pass. Cascade: the 512 flow is the LR pass, conditioned like res512.
         TRELLIS2Config.sdpaCastDtype = slatCfgSDPA.castDtype
-        t = Date(); MLXRandom.seed(seed)
+        t = Date(); MLXRandom.seed(runSeed)
         var shapeSlat = FlowEulerSampler.sampleSLat(
             model: try flow(.shape512), noiseFeats: MLXRandom.normal([coords.dim(0), 32]), coords: coords,
             cond: cond, negCond: negCond,
@@ -295,7 +302,7 @@ public final class Trellis2Pipeline {
             }
             log("  [2b] upsample \(upCoords.dim(0)) → re-quantized \(hrCoords.dim(0)) tokens @\(hrResolution/16)³ (\(String(format: "%.1f", -t.timeIntervalSinceNow))s)")
 
-            t = Date(); MLXRandom.seed(seed &+ 2)
+            t = Date(); MLXRandom.seed(runSeed &+ 2)
             shapeSlat = FlowEulerSampler.sampleSLat(
                 model: try flow(.shape1024), noiseFeats: MLXRandom.normal([hrCoords.dim(0), 32]), coords: hrCoords,
                 cond: cond1024, negCond: negCond1024,
@@ -326,7 +333,7 @@ public final class Trellis2Pipeline {
         let baseColor: MLXArray
         var metallicRoughness: MLXArray? = nil   // [N,2] metallic, roughness — only when pbrMaps
         if texture {
-            t = Date(); MLXRandom.seed(seed &+ 1)
+            t = Date(); MLXRandom.seed(runSeed &+ 1)
             let texSlat = FlowEulerSampler.sampleSLat(
                 model: try flow(tier.isCascade ? .tex1024 : .tex512),
                 noiseFeats: MLXRandom.normal([hrCoords.dim(0), 32]), coords: hrCoords,

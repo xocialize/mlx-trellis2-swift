@@ -48,7 +48,7 @@ and `struct_pca_thin_major`. They measure the planarity of the 32³ structure co
 - A card-collapsed run scores ≤ 0.032 on both; healthy runs score ≥ 0.355 / ≥ 0.294.
 - On the app's real collapsing input, 3 of 5 seeds collapsed. The metric predicted the mesh on all of them.
 - Details are in `mlxengine-3d/DEV/CardCollapse/RESULTS.md`.
-- No gate acts on it yet.
+- Since v0.18.0 the structure gate acts on it (README, "Card-collapse gate"): flat structures are reseeded up to 7 times before the SLat flows.
 
 **Corpus scaling + matting (t31 canonical, res1024, 2026-07-20):** e2e scales with
 TOKEN COUNT, not tier; the O(N²) shapeHR fit from one asset predicts the others

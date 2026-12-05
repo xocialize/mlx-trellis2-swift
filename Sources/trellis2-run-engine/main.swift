@@ -17,6 +17,7 @@ import Trellis2Kit
 //
 // Env:
 //   IMG          input PNG/JPEG (required)
+//   STRUCTURE_GATE=off  disable the card-collapse reseed gate (AB-T-0754); STRUCTURE_GATE_THRESHOLD / _RETRIES tune it
 //   WEIGHTS_DIR  consolidated weights root (the trellis2-consolidate OUT dir) for pre-publish validation
 //   OUT_GLB      output GLB path (default ./out_mesh_engine.glb)
 //   HR_RES       512 (default) / 1024 / 1536
@@ -142,7 +143,10 @@ do {
                                               pixal3dWeightsDir: env["PIXAL3D_WEIGHTS"].map { URL(fileURLWithPath: $0) },
                                               pixal3dOnly: env["PIXAL3D_ONLY"] == "1" ? true : nil,
                                               pixal3dMultiView: env["PIXAL3D_MV"] == "1" ? true : nil,
-                                              flowWeightsBF16: env["FLOW_WEIGHTS"] == "bf16" ? true : nil),
+                                              flowWeightsBF16: env["FLOW_WEIGHTS"] == "bf16" ? true : nil,
+                                              structureGate: env["STRUCTURE_GATE"]?.lowercased() == "off" ? false : nil,
+                                              structureGateThreshold: env["STRUCTURE_GATE_THRESHOLD"].flatMap(Double.init),
+                                              structureGateRetries: env["STRUCTURE_GATE_RETRIES"].flatMap(Int.init)),
                                           id: pixal3dLane ? PackageID(Pixal3DPackage.suggestedID) : nil)
     print("[engine] registered packageID=\(pkgID) | backers(imageTo3D)=\(await engine.packages(for: .imageTo3D))")
     let laneConfig = Trellis2Configuration(defaultMode: mode, tierCeiling: mode, maxAtlasSize: maxAtlas,

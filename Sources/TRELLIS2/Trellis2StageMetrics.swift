@@ -74,6 +74,11 @@ public struct Trellis2StageMetrics: Codable, Sendable {
     /// shows near zero here, before the SLat flows and the decode; healthy runs ≈ 0.4 / 0.3.
     public var structMinMaxExtent: Double? = nil
     public var structPcaThinMajor: Double? = nil
+    /// The structure gate (AB-T-0754): "off", "pass", "reseeded" or "exhausted"; the resamples it
+    /// took; and the seed the returned mesh was made with (== `seed` unless reseeded).
+    public var structureGate = "off"
+    public var structureRetries = 0
+    public var seedUsed: UInt64? = nil
 
     public var bake = BakeStageMetrics()
 
@@ -119,6 +124,9 @@ public struct Trellis2StageMetrics: Codable, Sendable {
         if let v = texDecodeS { r["tex_decode_s"] = v }
         if let v = structMinMaxExtent { r["struct_minmax_extent"] = v }
         if let v = structPcaThinMajor { r["struct_pca_thin_major"] = v }
+        r["structure_gate"] = structureGate
+        if structureGate != "off" { r["structure_retries"] = structureRetries }
+        if let v = seedUsed { r["seed_used"] = v }
         if let d = bake.detail {   // only when detail maps were asked for (records stay as before otherwise)
             r["bake_tangents_s"] = d.tangentsS
             r["bake_normal_map_s"] = d.normalMapS
@@ -181,10 +189,10 @@ extension Trellis2StageMetrics {
         return [e1, 3 * q - e1 - e3, e3]
     }
 
-    /// Records the structure stage's planarity from its [N, 4] coords (batch, x, y, z).
-    mutating func recordStructurePlanarity(coordsBXYZ flat: [Int32]) {
+    /// Planarity of [N, 4] structure coords (batch, x, y, z).
+    static func planarity(coordsBXYZ flat: [Int32]) -> (minMaxExtent: Double, pcaThinMajor: Double)? {
         var xyz = [Int32](); xyz.reserveCapacity(flat.count / 4 * 3)
         stride(from: 0, to: flat.count - 3, by: 4).forEach { xyz += [flat[$0 + 1], flat[$0 + 2], flat[$0 + 3]] }
-        if let p = Self.planarity(xyz: xyz) { structMinMaxExtent = p.minMaxExtent; structPcaThinMajor = p.pcaThinMajor }
+        return planarity(xyz: xyz)
     }
 }

@@ -538,6 +538,36 @@ counts on the v0.13.0 GLBs) predate this change.
 saved decoder outputs (the arrays `MeshBake.run` takes), so the maps can be iterated without running
 diffusion. `--repeat` bakes twice and compares the bytes: identical with both maps on.
 
+## Card-collapse gate (v0.18.0, on by default; AB-T-0754)
+
+On a low-coverage picture (thin limbs or a pole, a lot of white background), TRELLIS.2 sometimes flattens the sparse structure into a sheet. Everything after that renders a zero-thickness card, invisible edge-on. The reference implementation does it too: on the worst input measured, the oracle collapses on 2 of 5 seeds and this port on about 12 of 16 (AB-R-1258).
+
+The structure's planarity predicts the outcome before any SLat work. Cards score ≤ 0.032 for smallest/largest extent on the 32³ coords, healthy runs ≥ 0.355.
+
+**What the gate does:**
+- After the SS decode, a structure under `structureGateThreshold` (default 0.1) is resampled with a derived seed, `seed + k·1,000,003`, up to `structureGateRetries` times (default 7).
+- If every attempt is flat, it keeps the least flat one and reports `exhausted`.
+- Each retry costs one SS flow: about 17 s at res512, about 40 s in a res1024 run. That is far less than decoding and baking a card.
+
+**Determinism:**
+- A retry re-runs the whole generation under the derived seed, so the same request always gives the same GLB.
+- A reseeded GLB's mesh equals a plain run at the seed used, byte for byte in its binary chunk.
+- A reseeded GLB records the reseed in `asset.extras.trellis2`: `seed`, `seed_used`, `structure_gate`, `structure_retries`, `struct_minmax_extent`.
+- A run that passes on its first try writes exactly the bytes it wrote before the gate existed.
+
+**Switches:**
+- Configuration: `Trellis2Configuration.structureGate = false` turns it off; `structureGateThreshold` and `structureGateRetries` tune it.
+- Driver: `STRUCTURE_GATE=off`, `STRUCTURE_GATE_THRESHOLD`, `STRUCTURE_GATE_RETRIES`.
+- `Trellis2Pipeline.generate` and `generatePixal3D` take `structureGate: StructureGate?`, nil (off) by default, so parity tools and callers that force noise or topology are unchanged.
+
+Metrics: `structure_gate` (`off`, `pass`, `reseeded` or `exhausted`), `structure_retries`, `seed_used`, and the chosen structure's `struct_minmax_extent` and `struct_pca_thin_major`. The SS timers sum all attempts.
+
+**Checked on 2026-12-04:**
+- The app's collapsing input at seeds 42, 0 and 1 reseeded 1, 1 and 3 times and came out volumetric (mesh min/max 0.34 / 0.32 / 0.45).
+- July's control input passes first try, byte-identical to v0.17.0 plus the metric.
+
+Consumers that render fixed-yaw turnarounds should still check mesh extents (min/max < 0.08 → fall back): `exhausted` can still return a card.
+
 ## Engine and mlx-swift pins
 
 From v0.15.0 the package needs mlx-engine-swift `from: "0.79.0"` (contract 1.64.0: typed imageTo3D cameras,

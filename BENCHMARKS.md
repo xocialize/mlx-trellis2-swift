@@ -43,6 +43,13 @@ drape, mild trim-continuity erosion (broken dashes), ~15% e2e off cascade —
 acceptable as an opt-in fast mode. 8 = REJECTED (white blotch texture artifacts).
 Changing steps changes SS too → different sample; judge end-to-end, not per-stage.
 
+**Structure planarity (2026-12-04, AB-T-0048):** every record carries `struct_minmax_extent`
+and `struct_pca_thin_major`. They measure the planarity of the 32³ structure coords right after the SS decode.
+- A card-collapsed run scores ≤ 0.032 on both; healthy runs score ≥ 0.355 / ≥ 0.294.
+- On the app's real collapsing input, 3 of 5 seeds collapsed. The metric predicted the mesh on all of them.
+- Details are in `mlxengine-3d/DEV/CardCollapse/RESULTS.md`.
+- No gate acts on it yet.
+
 **Corpus scaling + matting (t31 canonical, res1024, 2026-07-20):** e2e scales with
 TOKEN COUNT, not tier; the O(N²) shapeHR fit from one asset predicts the others
 within ~8%. tex-bf16 validated across all 5 classes (no washout). The run-engine

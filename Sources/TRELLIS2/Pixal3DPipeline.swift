@@ -227,6 +227,7 @@ extension Trellis2Pipeline {
         let coords = topology?.ss ?? ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
         metrics.ssDecodeS = -t.timeIntervalSinceNow
         metrics.voxels32 = coords.dim(0)
+        metrics.recordStructurePlanarity(coordsBXYZ: coords.asType(.int32).asArray(Int32.self))
         capture?("ss", ["samples": zs, "coords": coords])
         log("  [1] Pixal3D sparse structure: \(coords.dim(0)) voxels @32³ (\(String(format: "%.1f", metrics.ssSampleS + metrics.ssDecodeS))s)")
 

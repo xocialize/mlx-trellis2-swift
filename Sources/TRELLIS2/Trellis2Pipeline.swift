@@ -230,6 +230,7 @@ public final class Trellis2Pipeline {
         let coords = ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
         metrics.ssDecodeS = -t.timeIntervalSinceNow                 // [1b] SS decoder → coords
         metrics.voxels32 = coords.dim(0)
+        metrics.recordStructurePlanarity(coordsBXYZ: coords.asType(.int32).asArray(Int32.self))
         log("  [1] sparse structure: \(coords.dim(0)) voxels @32³ (\(String(format: "%.1f", metrics.ssSampleS + metrics.ssDecodeS))s)")
 
         // 2) shape SLat (SDPA per `slatCfgSDPA`; default fp32 — CFG quality). res512: the 512

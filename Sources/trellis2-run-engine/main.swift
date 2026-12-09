@@ -107,6 +107,8 @@ do {
         matting = { image in
             let resp = try await engine.run(MattingRequest(image: image), package: matteID)
             guard let m = resp as? MattingResponse else { fatalError("unexpected matting response \(type(of: resp))") }
+            // MATTE_OUT=<png>: keep the matte the package used (the reference for `pixal3deval --original`'s REF_ALPHA)
+            if let p = env["MATTE_OUT"] { try m.matte.data.write(to: URL(fileURLWithPath: p)) }
             return m.matte
         }
     } else {
@@ -180,6 +182,14 @@ do {
     if let cam = resp.camera {
         print("[engine] response camera: fov \(cam.fovXDegrees ?? -1)° frame \(resp.frame?.rawValue ?? "nil") "
               + "c2w \(cam.cameraToWorld ?? [])")
+        // RESPONSE_JSON (default <OUT_GLB>.response.json): the returned camera and frame as a host gets
+        // them, for `pixal3deval --original` (AB-A-0395).
+        let respPath = env["RESPONSE_JSON"] ?? outGLB + ".response.json"
+        let obj: [String: Any] = ["camera": ["fovXDegrees": cam.fovXDegrees.map { $0 as Any } ?? NSNull(),
+                                             "cameraToWorld": cam.cameraToWorld ?? []],
+                                  "frame": resp.frame.map { $0.rawValue as Any } ?? NSNull()]
+        try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+            .write(to: URL(fileURLWithPath: respPath))
     }
     // RUNS=N repeats the same request in this process (flows cached) and reports whether every GLB
     // is byte-identical to the first — the in-process half of the determinism check.

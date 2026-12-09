@@ -62,6 +62,52 @@ public struct Pixal3DCameraReport: Sendable {
     public let appliedTransform: [Double]
     /// Camera-to-world of view 0 in the returned mesh's frame.
     public let camera0ToMesh: [Double]
+    /// Single view: the square the picture was cut to (AB-A-0395), set by the package. nil for posed multi-view.
+    public var crop: Pixal3DCrop? = nil
+}
+
+/// The region of the picture a single-view Pixal3D camera sees (AB-A-0395).
+///
+/// Units: pixels of the picture as the package received it (decoded as stored, no EXIF rotation),
+/// before any matting or the 1024 px downscale. Origin top-left, y down, edge coordinates (pixel
+/// (i, j) spans [i, i+1) × [j, j+1)). The box may extend past the picture's edges (the package pads
+/// with black there). It is the square crop ×1.1 about the alpha bbox (alpha > 0.8), mapped back per
+/// axis, so `width` and `height` can differ by a rounding fraction; with no usable alpha it is the
+/// whole picture (stretched to a square), so `width`/`height` is the picture's aspect.
+///
+/// The camera's image plane spans the box: a point at (Xc, Yc, Zc) in view 0's camera frame
+/// (−Z forward, +Y up; mesh point → camera by `inverse(camera0ToMesh)`) lands at
+///   px = x + width  · (0.5 + Xc / (−Zc · 2 · tan(fovX / 2)))
+///   py = y + height · (0.5 − Yc / (−Zc · 2 · tan(fovX / 2)))
+/// fovX spans the box's width, and, the conditioning square, its height as well.
+public struct Pixal3DCrop: Sendable, Equatable, Codable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+    /// The received picture's size in pixels, so a host can check the crop belongs to its picture.
+    public var imageWidth: Int
+    public var imageHeight: Int
+
+    public init(x: Double, y: Double, width: Double, height: Double, imageWidth: Int, imageHeight: Int) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+        self.imageWidth = imageWidth; self.imageHeight = imageHeight
+    }
+
+    /// The whole picture (the no-alpha path).
+    public static func whole(width: Int, height: Int) -> Pixal3DCrop {
+        Pixal3DCrop(x: 0, y: 0, width: Double(width), height: Double(height), imageWidth: width, imageHeight: height)
+    }
+
+    /// [x, y, width, height], the `pixal3d_crop` value.
+    public var array: [Double] { [x, y, width, height] }
+
+    /// The same box in a picture of another size that maps edges proportionally (a resampled copy,
+    /// for example the matted frame back to the received picture): per axis, edge e → e · new / old.
+    public func rescaled(toWidth w: Int, height h: Int) -> Pixal3DCrop {
+        let sx = Double(w) / Double(imageWidth), sy = Double(h) / Double(imageHeight)
+        return Pixal3DCrop(x: x * sx, y: y * sy, width: width * sx, height: height * sy, imageWidth: w, imageHeight: h)
+    }
 }
 
 extension Trellis2Pipeline {

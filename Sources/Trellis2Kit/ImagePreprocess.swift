@@ -4,6 +4,7 @@ import MLXToolKit
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import TRELLIS2
 
 /// Host-side image preprocessing for the DINOv3 conditioner. Reproduces TRELLIS.2's
 /// `preprocess_image`: honor a foreground alpha (a pre-masked RGBA input), crop to a square bbox
@@ -57,7 +58,13 @@ enum ImagePreprocess {
     /// (> 0.8), square crop of side `int(max_extent · 1.1)` about the bbox centre, composite on black,
     /// resize to `size`. Returns (ImageNet-normalized DINOv3 input, raw [0,1] NAF guide), NCHW.
     /// The 1.1 margin matters here: the camera model maps the unit cube to the crop's framing.
-    static func pixal3dPixels(from image: Image, size: Int) throws -> (normalized: MLXArray, guide: MLXArray) {
+    ///
+    /// `crop` is the box it cut (AB-A-0395), in `image`'s own pixels (before the `maxSide` downscale):
+    /// the downscaled frame's edges [x0, x0+side] mapped back per axis (e · original / downscaled,
+    /// which is how `drawRGBA8` resamples), or the whole picture on the stretch path (no alpha, or no
+    /// pixel above the threshold). The crop does not depend on `size`.
+    static func pixal3dPixels(from image: Image, size: Int) throws
+        -> (normalized: MLXArray, guide: MLXArray, crop: Pixal3DCrop) {
         let (cg, hasAlpha) = try decodeCGImage(image)
         let side0 = max(cg.width, cg.height)
         let scale = side0 > maxSide ? Double(maxSide) / Double(side0) : 1.0
@@ -65,12 +72,25 @@ enum ImagePreprocess {
         let H = max(1, Int((Double(cg.height) * scale).rounded()))
         let pm = drawRGBA8(cg, width: W, height: H)
         let rgb: [Float]
+        let crop: Pixal3DCrop
         if hasAlpha, let bbox = foregroundBBox(pm, W: W, H: H, margin: 1.1) {
             rgb = cropCompositeResize(pm, W: W, H: H, bbox: bbox, target: size)
+            let sx = Double(cg.width) / Double(W), sy = Double(cg.height) / Double(H)
+            crop = Pixal3DCrop(x: Double(bbox.x0) * sx, y: Double(bbox.y0) * sy,
+                               width: Double(bbox.side) * sx, height: Double(bbox.side) * sy,
+                               imageWidth: cg.width, imageHeight: cg.height)
         } else {
             rgb = drawRGB(cg, side: size)
+            crop = .whole(width: cg.width, height: cg.height)
         }
-        return planes(rgb, size: size)
+        let p = planes(rgb, size: size)
+        return (p.normalized, p.guide, crop)
+    }
+
+    /// The decoded picture's size in pixels (as stored; no EXIF rotation).
+    static func pixelSize(of image: Image) throws -> (width: Int, height: Int) {
+        let (cg, _) = try decodeCGImage(image)
+        return (cg.width, cg.height)
     }
 
     /// Pixal3D posed multi-view preprocessing (`inference_mv.py` `to_cond_tensor`): no crop — the
@@ -328,7 +348,13 @@ enum ImagePreprocess {
 public enum Pixal3DPreprocess {
     /// Single view: alpha-bbox crop with a 1.1 margin, black composite, resize. (normalized, guide), NCHW.
     public static func singleView(_ image: Image, size: Int) throws -> (normalized: MLXArray, guide: MLXArray) {
-        try ImagePreprocess.pixal3dPixels(from: image, size: size)
+        let p = try ImagePreprocess.pixal3dPixels(from: image, size: size)
+        return (p.normalized, p.guide)
+    }
+    /// The box the single view cuts `image` to, in `image`'s own pixels (AB-A-0395; see `Pixal3DCrop`).
+    /// A run that matted the picture first reports the matted frame's box rescaled to the received picture.
+    public static func singleViewCrop(_ image: Image) throws -> Pixal3DCrop {
+        try ImagePreprocess.pixal3dPixels(from: image, size: 64).crop
     }
     /// Single-view alpha matte in the same crop frame, [size·size] row-major (nil without alpha).
     public static func singleViewAlpha(_ image: Image, size: Int) throws -> [Float]? {

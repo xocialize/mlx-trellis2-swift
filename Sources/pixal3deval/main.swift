@@ -18,6 +18,14 @@ import Trellis2Kit
 
 setvbuf(stdout, nil, _IONBF, 0)
 let args = CommandLine.arguments
+// AB-A-0395 modes (Original.swift): --original, --crop-check, --render-ortho
+switch args.count > 1 ? args[1] : "" {
+case "--original": try runOriginal(args); exit(0)
+case "--crop-check": try runCropCheck(args); exit(0)
+case "--render-ortho": try runRenderOrtho(args); exit(0)
+case "--compare": try runCompare(args); exit(0)
+default: break
+}
 guard args.count >= 4 else { fatalError("usage: pixal3deval <glb> <metrics.json> <image> [out.json] [render.png]") }
 let res = 512
 

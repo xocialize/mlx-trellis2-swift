@@ -739,7 +739,8 @@ public final class Trellis2Package: ModelPackage {
         let mattingS = configuration.matting != nil ? -tMat.timeIntervalSinceNow : 0
         if options.pixal3d {
             return try runPixal3D(pipeline: pipeline, views: views, tier: tier, options: options, mattingS: mattingS,
-                                  typedCameras: req.cameras, typedFrame: req.frame)
+                                  typedCameras: req.cameras, typedFrame: req.frame,
+                                  receivedSize: try ImagePreprocess.pixelSize(of: req.image))
         }
         // Profiling bookends (metricsPath set): preprocessing (CPU) is timed separately from the
         // DINOv3 encode (GPU) — each encode is eval-barriered so the delta is real wall-clock.
@@ -859,7 +860,8 @@ public final class Trellis2Package: ModelPackage {
     /// one camera-to-world per view, no crop, the `_mv` weights. Cascade tiers only.
     private func runPixal3D(pipeline: Trellis2Pipeline, views: [Image], tier: Trellis2Tier,
                             options: Trellis2RequestOptions, mattingS: Double,
-                            typedCameras: [ImageTo3DCamera]? = nil, typedFrame: ImageTo3DFrame? = nil) throws -> ImageTo3DResponse {
+                            typedCameras: [ImageTo3DCamera]? = nil, typedFrame: ImageTo3DFrame? = nil,
+                            receivedSize: (width: Int, height: Int)? = nil) throws -> ImageTo3DResponse {
         // Typed contract fields (1.64.0) win over the v0.13.0 metaData keys (kept as the fallback).
         let posedTyped = typedCameras.map { cs in !cs.isEmpty && cs.allSatisfy { $0.cameraToWorld != nil } } ?? false
         let frameRaw = typedFrame?.rawValue ?? options.pixal3dFrame
@@ -896,17 +898,27 @@ public final class Trellis2Package: ModelPackage {
         }
         let posed = posedTyped || options.pixal3dCameras != nil
         let tPre = Date()
+        var crop: Pixal3DCrop? = nil      // single view: the box view 0 was cut to (AB-A-0395)
         let pviews: [Pixal3DView] = try views.enumerated().map { i, img in
-            let p512 = posed ? try ImagePreprocess.pixal3dViewPixels(from: img, size: 512)
-                             : try ImagePreprocess.pixal3dPixels(from: img, size: 512)
-            let p1024 = posed ? try ImagePreprocess.pixal3dViewPixels(from: img, size: 1024)
-                              : try ImagePreprocess.pixal3dPixels(from: img, size: 1024)
+            if posed {
+                let p512 = try ImagePreprocess.pixal3dViewPixels(from: img, size: 512)
+                let p1024 = try ImagePreprocess.pixal3dViewPixels(from: img, size: 1024)
+                return Pixal3DView(normalized512: p512.normalized, guide512: p512.guide,
+                                   normalized1024: p1024.normalized, guide1024: p1024.guide, camera: cams[i])
+            }
+            let p512 = try ImagePreprocess.pixal3dPixels(from: img, size: 512)
+            let p1024 = try ImagePreprocess.pixal3dPixels(from: img, size: 1024)
+            if i == 0 { crop = p512.crop }
             return Pixal3DView(normalized512: p512.normalized, guide512: p512.guide,
                                normalized1024: p1024.normalized, guide1024: p1024.guide, camera: cams[i])
         }
+        // The matting hook hands back the picture capped at 1024 px: report in the received picture's pixels.
+        if let c = crop, let r = receivedSize, (c.imageWidth, c.imageHeight) != (r.width, r.height) {
+            crop = c.rescaled(toWidth: r.width, height: r.height)
+        }
         let preprocessS = -tPre.timeIntervalSinceNow
         try Task.checkCancellation()
-        let (bakedOpt, _, stageMetrics, camera) = try pipeline.generatePixal3D(
+        var (bakedOpt, _, stageMetrics, camera) = try pipeline.generatePixal3D(
             tier: tier, views: pviews, multiViewWeights: posed && views.count > 1,
             ssPhases: SSGrid.ropePhases(resolution: 16),
             shapeMean: MLXArray(shapeMean), shapeStd: MLXArray(shapeStd),
@@ -921,9 +933,10 @@ public final class Trellis2Package: ModelPackage {
             structureGate: configuration.resolvedStructureGate,
             frame: Pixal3DFrame(rawValue: frameRaw) ?? .front, log: { _ in })
         guard let baked = bakedOpt else { throw PackageError.notLoaded }
+        camera.crop = crop
         try Task.checkCancellation()
         let tGlb = Date()
-        let glb = try Self.glbData(baked, options: options, extras: Self.gateExtras(stageMetrics))
+        let glb = try Self.glbData(baked, options: options, extras: Self.glbExtras(stageMetrics, crop: crop))
         let glbExportS = -tGlb.timeIntervalSinceNow
         let mesh = Mesh(format: .glb, data: glb, vertexCount: baked.vertices.dim(0), faceCount: baked.faces.dim(0),
                         hasVertexColors: false)
@@ -935,6 +948,10 @@ public final class Trellis2Package: ModelPackage {
             rec["pixal3d_distance"] = camera.distance
             rec["pixal3d_frame"] = camera.frame.rawValue
             rec["pixal3d_camera0_to_mesh"] = camera.camera0ToMesh
+            if let crop {
+                rec["pixal3d_crop"] = crop.array
+                rec["pixal3d_image_size"] = [crop.imageWidth, crop.imageHeight]
+            }
             rec["matting_s"] = mattingS
             rec["preprocess_s"] = preprocessS
             rec["glb_export_s"] = glbExportS
@@ -961,13 +978,26 @@ public final class Trellis2Package: ModelPackage {
     // MARK: GLB
 
     /// The response GLB: base colour, plus whichever opt-in maps the request switched on.
-    /// `asset.extras` for a GLB whose structure was reseeded (AB-T-0754); nil otherwise, so an
-    /// ungated or first-try run's GLB is byte-identical to before the gate.
+    /// `asset.extras.trellis2` for a GLB whose structure was reseeded (AB-T-0754); nil otherwise, so an
+    /// ungated or first-try stock run's GLB is byte-identical to before the gate.
     static func gateExtras(_ m: Trellis2StageMetrics) -> [String: Any]? {
         guard m.structureRetries > 0, let used = m.seedUsed else { return nil }
         return ["trellis2": ["seed": m.seed, "seed_used": used, "structure_gate": m.structureGate,
                              "structure_retries": m.structureRetries,
                              "struct_minmax_extent": m.structMinMaxExtent ?? 0]]
+    }
+
+    /// The gate's keys plus, on a single-view Pixal3D run, `pixal3d_crop` ([x, y, w, h] in the received
+    /// picture's pixels) and `pixal3d_image_size` ([w, h]) (AB-A-0395), in the same `trellis2` object.
+    /// Every single-view Pixal3D GLB therefore carries extras (its bytes moved in v0.19.0); stock and
+    /// posed multi-view GLBs are unchanged.
+    static func glbExtras(_ m: Trellis2StageMetrics, crop: Pixal3DCrop?) -> [String: Any]? {
+        var t = (gateExtras(m)?["trellis2"] as? [String: Any]) ?? [:]
+        if let crop {
+            t["pixal3d_crop"] = crop.array
+            t["pixal3d_image_size"] = [crop.imageWidth, crop.imageHeight]
+        }
+        return t.isEmpty ? nil : ["trellis2": t]
     }
 
     static func glbData(_ baked: BakedMesh, options: Trellis2RequestOptions, extras: [String: Any]? = nil) throws -> Data {

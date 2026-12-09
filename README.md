@@ -221,7 +221,7 @@ IoU 0.974–0.989 on all five items.
 or better than MoGe-2 on the five corpus items (AB-R-0865), but those are studio product photos; MoGe-2
 read them as 30–49°. For in-the-wild photos (a phone shot, a wide lens), the host should supply the
 FOV, for example from EXIF focal length. Upstream defaults to a MoGe-2 estimate, and ComfyUI's template
-wires MoGe-2 with a 49.13° fallback. MoGe-2 is not ported, and nothing here estimates the FOV. Posed multi-view takes one camera-to-world matrix per view (Z-up world, the
+wires MoGe-2 with a 49.13° fallback. MoGe-2 is not ported, and nothing here estimates the FOV. For an orthographic drawing, render it through a 20° camera ("Small fields of view and orthographic pictures" below). From v0.19.0 a single view also reports the crop its camera maps to ("The crop a single view was cut to"). Posed multi-view takes one camera-to-world matrix per view (Z-up world, the
 camera looks down its −Z with +Y up; view 0 is the canonical front
 `[[1,0,0,0],[0,0,−1,−d],[0,1,0,0],[0,0,0,1]]`). Every view is placed relative to view 0
 (`calc_mat_i = F(d₀)·inv(C₀)·C_i`), the projected features and global tokens are averaged over
@@ -553,7 +553,7 @@ The structure's planarity predicts the outcome before any SLat work. Cards score
 - A retry re-runs the whole generation under the derived seed, so the same request always gives the same GLB.
 - A reseeded GLB's mesh equals a plain run at the seed used, byte for byte in its binary chunk.
 - A reseeded GLB records the reseed in `asset.extras.trellis2`: `seed`, `seed_used`, `structure_gate`, `structure_retries`, `struct_minmax_extent`.
-- A run that passes on its first try writes exactly the bytes it wrote before the gate existed.
+- A stock run that passes on its first try writes exactly the bytes it wrote before the gate existed. From v0.19.0 a single-view Pixal3D GLB always carries `asset.extras.trellis2` with its crop (next section); its binary chunk is unchanged.
 
 **Switches:**
 - Configuration: `Trellis2Configuration.structureGate = false` turns it off; `structureGateThreshold` and `structureGateRetries` tune it.
@@ -567,6 +567,98 @@ Metrics: `structure_gate` (`off`, `pass`, `reseeded` or `exhausted`), `structure
 - July's control input passes first try, byte-identical to v0.17.0 plus the metric.
 
 Consumers that render fixed-yaw turnarounds should still check mesh extents (min/max < 0.08 → fall back): `exhausted` can still return a card.
+
+## The crop a single view was cut to (v0.19.0; AB-A-0395)
+
+A single-view Pixal3D camera maps the unit cube to the square the picture was cut to (the alpha bbox
+above 0.8, ×1.1, after a downscale to 1024 px a side). From v0.19.0 the package reports that square, so
+a host can put the returned mesh back on its picture with only what the job returned.
+
+**Where:**
+- the GLB: `asset.extras.trellis2.pixal3d_crop` = `[x, y, width, height]` and `pixal3d_image_size` =
+  `[width, height]` of the picture, in the same object as the structure gate's keys;
+- `Pixal3DCameraReport.crop` (`Pixal3DCrop`);
+- the metrics record: `pixal3d_crop`, `pixal3d_image_size`.
+
+`ImageTo3DResponse` is unchanged: the crop needs no contract change. Posed multi-view reports no crop
+(its views are not cropped).
+
+**Units.** Floats, in pixels of the picture as the package received it: decoded as stored (no EXIF
+rotation), before the matting hook and the 1024 px downscale. Origin top-left, y down, edge coordinates
+(pixel (i, j) spans [i, i+1) × [j, j+1)). The box may run past the picture's edges (the package pads
+with black). It is the downscaled frame's integer box mapped back per axis, so `width` and `height` can
+differ by a fraction of a pixel. A picture with no usable alpha is stretched to a square whole; the crop
+is then the whole picture, `[0, 0, W, H]`.
+
+**The host's projection.** A mesh point p goes to view 0's camera frame by `inverse(camera0ToMesh)`
+(−Z forward, +Y up), giving (Xc, Yc, Zc), and lands on the picture at
+
+    px = x + width  · (0.5 + Xc / (−Zc · 2 · tan(fovX / 2)))
+    py = y + height · (0.5 − Yc / (−Zc · 2 · tan(fovX / 2)))
+
+with `fovX` and `camera0ToMesh` from `ImageTo3DResponse.camera`. Upstream's projection puts pixel
+centres at integers, which moves its principal point 0.5/res of the crop right and down (res = the
+conditioning resolution, 512 or 1024). Adding that term moved the IoU below by −0.003 to +0.002 with no
+consistent sign, so the formula leaves it out.
+
+**Bytes.** Every single-view Pixal3D GLB now carries extras, so Pixal3D goldens move; the binary chunk
+does not (the 2026-12-04 res1024 dress: BIN identical, JSON identical apart from `asset.extras`).
+Stock and posed multi-view GLBs are unchanged.
+
+**Checked on 2026-12-09** (`/Volumes/DEV_VOL1/Evidence/pixal3d-crop-2026-12-09/`; release build,
+M5 Max 128 GB, `trellis2-run-engine` with `PIXAL3D_ONLY=1`, res1024, fp32 flows, seed 0, 20°):
+
+`pixal3deval --original` reads the returned camera (`RESPONSE_JSON`, which the driver writes) and the
+crop in the GLB, projects the mesh onto the original picture at its full size with the formula above,
+and reads silhouette IoU against the picture's own alpha > 0.5.
+
+| picture | what it exercises | crop | IoU on the original | IoU in the crop frame |
+|---|---|---|---|---|
+| dress | corpus, 1024² | [58, 56, 902, 902] | **0.9839** | 0.9831 |
+| hair | corpus, crop past every edge | [−30, −24, 1074, 1074] | **0.9752** | 0.9768 |
+| shoes | corpus | [50, 81, 940, 940] | **0.9719** | 0.9731 |
+| skirt | corpus | [153, 122, 722, 722] | **0.9870** | 0.9871 |
+| top | corpus | [53, 41, 954, 954] | **0.9874** | 0.9875 |
+| wide dress | 2400×1500, downscaled to 1024×640, `yUp` | [977.34, 182.81, 1120.31, 1120.31] | 0.9799 | — |
+| edge shoes | 1300×1100, downscaled; crop past the left and top | [−33.01, −148.61, 939.45, 939.95] | 0.9698 | 0.9711 |
+| portrait skirt | 700×1000 | [116, 542, 468, 468] | 0.9950 | — |
+| opaque top | 1600×1200 on white, no alpha: BiRefNet mats it at 1024×768 | [331.25, 145.31, 1103.12, 1103.12] | 0.9816 against the matte used | — |
+
+- The five corpus items all read IoU ≥ 0.97 on their original pictures (0.9719–0.9874), within 0.002 of
+  the crop-frame eval.
+- Edge shoes is the corpus's weakest item re-framed. Its mesh closes the shoe's opening behind the
+  tongue, which the picture leaves open, and it reads 0.9711 in the crop frame too.
+- Against the corpus's own alpha the opaque top reads 0.8898: BiRefNet's matte keeps a region under the
+  hem that the corpus alpha drops, and the mesh follows the matte. The driver's `MATTE_OUT` keeps the
+  matte. Its crop is the matted frame's box × 1.5625 exactly.
+- `pixal3deval --crop-check` (CPU) resamples each picture's alpha through the reported box with
+  host-side code and compares it with the package's own crop-frame alpha. On all nine pictures with
+  alpha, the best match over shifts of ±3 px is at no shift (hair ties at +0.5 px).
+
+## Small fields of view and orthographic pictures (2026-12-09; AB-A-0395 question 4)
+
+The question was whether an orthographic sheet should be sent with a field of view of 1–5° or rendered
+through a 20° camera. Measured at 2° against 20°, on the five corpus photos and on three orthographic
+pictures that `pixal3deval --render-ortho` made from known meshes (the P3 res1024 dress, skirt and
+shoes, unlit base colour, front view):
+
+| input | IoU on the original, 20° / 2° | chamfer to the known mesh, 20° / 2° |
+|---|---|---|
+| corpus photos (5) | 0.9719–0.9874 (mean 0.9811) / 0.9637–0.9832 (mean 0.9749) | — |
+| orthographic dress | 0.9889 / 0.9856 | 0.0287 / 0.0399 |
+| orthographic skirt | 0.9929 / 0.9841 | 0.0152 / 0.0194 |
+| orthographic shoes | 0.9877 / 0.9834 | 0.0137 / 0.0144 |
+
+Chamfer is the mean nearest-vertex distance, as a fraction of the mesh's width (`pixal3deval --compare`).
+
+- 2° runs: no structure collapsed or reseeded. Every item still fits less well than at 20°, and the
+  shoes fall under 0.97 (0.9637).
+- Depth at 2° moves 4–17 % per item, in no consistent direction.
+- On truly orthographic pictures, declaring 20° comes out closer to the true shape than declaring 2°, on
+  all three items.
+
+So render the sheet through a 20° camera and send `fovX` 20. That matches the camera Pixal3D was
+proven at. If the sheet stays orthographic, declaring 20° still beats declaring 2°. One seed per run.
 
 ## Engine and mlx-swift pins
 
@@ -584,7 +676,7 @@ picked upstream, so apps lost the leak fix.
 - `Sources/parity/` — the parity harness. `swift run -c release parity` runs every gate.
 - `Sources/dinoparity/` — the DINOv3 conditioning gate (`swift run -c release dinoparity`).
 - `Sources/pixal3dparity/` — the Pixal3D gate against the CUDA goldens (`swift run -c release pixal3dparity`; README "Pixal3D mode").
-- `Sources/pixal3deval/` — renders a Pixal3D GLB through its camera and scores it against the photo (IoU, colour).
+- `Sources/pixal3deval/` — renders a Pixal3D GLB through its camera and scores it against the photo (IoU, colour); `--original` projects it onto the original picture with the returned camera and crop, `--crop-check` round-trips the crop on the CPU, `--render-ortho` makes an orthographic picture of a GLB (v0.19.0).
 - `Tools/pixal3d/` — Pixal3D weight and golden converters.
 - `Sources/meshbake/` — end-to-end mesh+texture demo (`swift run -c release meshbake`).
 

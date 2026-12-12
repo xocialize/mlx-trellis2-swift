@@ -84,6 +84,23 @@ check("C13 registration (IoC)", registration.manifest.capabilities == [.imageTo3
       "PackageRegistration.of(Trellis2Package.self)")
 
 // ---------------------------------------------------------------------------------------------
+section("Shared frame yUpFront (contract 1.71.0, AB-A-0403)")
+do {
+    let stock = Trellis2Package.stockControls
+    check("stock declaration coherent", stock.declarationProblems.isEmpty, "\(stock.declarationProblems)")
+    check("stock surface carries the declaration", manifest.surfaces.first?.imageTo3DControls == stock)
+    let img = Image(format: .png, data: Data([0x89]))
+    let glb = Mesh(format: .glb, data: Data([0x67, 0x6C, 0x54, 0x46]))
+    check("stock admits frame yUpFront",
+          ImageTo3DControls.refusal(for: ImageTo3DRequest(image: img, frame: .yUpFront), declared: stock) == nil)
+    check("stock refuses a guide mesh (it is a producer)",
+          ImageTo3DControls.refusal(for: ImageTo3DRequest(image: img, guideMesh: ImageTo3DGuideMesh(mesh: glb, frame: .yUpFront)),
+                                    declared: stock) != nil)
+    check("Pixal3D refuses frame yUpFront (its mesh is camera-relative)",
+          ImageTo3DControls.refusal(for: ImageTo3DRequest(image: img, frame: .yUpFront), declared: Pixal3DPackage.controls) != nil)
+}
+
+// ---------------------------------------------------------------------------------------------
 section("MAT-1..5 (MaterializationConformance, offline)")
 
 /// A minimal VALID safetensors byte stream (8-byte LE header length + JSON header) carrying the
@@ -370,7 +387,10 @@ if let surf = pm.surfaces.first {
     check("P3D surface advertises cameras and frame", surf.parameters.contains { $0.name == "cameras" }
           && surf.parameters.contains { $0.name == "frame" }, "\(surf.parameters.map(\.name))")
 }
-check("stock surface declares no camera controls", manifest.surfaces.first?.imageTo3DControls == nil)
+// Since contract 1.71.0 the stock surface declares outputFrames [yUpFront]; it still takes no camera levers.
+check("stock surface declares no camera controls",
+      manifest.surfaces.first?.imageTo3DControls?.features.isEmpty == true
+      && manifest.surfaces.first?.imageTo3DControls?.fovXDegreesRange == nil)
 let pfp = pm.requirements.footprints.first
 check("P3D manifest footprint = the Pixal3D res1536 lane",
       pfp.map { $0.residentBytes + $0.peakActivationBytes } == pixTotals.last)

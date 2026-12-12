@@ -561,14 +561,21 @@ public enum Trellis2Error: Error, Sendable {
 public final class Trellis2Package: ModelPackage {
     public typealias Configuration = Trellis2Configuration
 
+    /// The stock surface's declaration (contract 1.71.0, AB-A-0403): it returns the shared `yUpFront` frame on
+    /// request (glTF Y-up, subject front toward +Z; upstream to_glb's (x, z, −y) swap), so a refiner that takes a
+    /// guide mesh in that frame (Direct3D-V3) can be chained after it, checked from both declarations. No camera
+    /// levers: the stock flows place their own camera.
+    public nonisolated static let stockControls = ImageTo3DControls(outputFrames: [.yUpFront])
+
     public nonisolated static var manifest: PackageManifest {
         makeManifest(sourceRepo: "microsoft/TRELLIS.2-4B", footprint: Trellis2Footprint.worstLane,
                      surface: ImageTo3DContract.descriptor(
                         name: "trellis2-image-to-3d",
                         summary: "Generate a UV-textured 3D triangle mesh (GLB) from a single image. Invents "
                                + "geometry + a base-color texture atlas from one view; pick detail via mode "
-                               + "res512/res1024/res1536.",
-                        modes: [ImageTo3DContract.res512, ImageTo3DContract.res1024, ImageTo3DContract.res1536]))
+                               + "res512/res1024/res1536. Ask frame yUpFront to chain a refiner (Direct3D-V3).",
+                        modes: [ImageTo3DContract.res512, ImageTo3DContract.res1024, ImageTo3DContract.res1536],
+                        controls: stockControls))
     }
 
     /// The manifest shape shared by the stock package and `Pixal3DPackage` (licence, backends, OS, chip,
@@ -697,11 +704,19 @@ public final class Trellis2Package: ModelPackage {
         }
 
         // Per-request overrides (AB-A-0263): metaData keys over the configuration; malformed → refused here.
-        let options = try Trellis2RequestOptions(metaData: req.metaData, configuration: configuration)
+        var options = try Trellis2RequestOptions(metaData: req.metaData, configuration: configuration)
         // Contract 1.64.0 (AB-A-0284): typed cameras / frame. The stock surface declares no camera controls,
         // so it refuses them (what the engine's pre-flight does); the Pixal3D path takes them.
-        if !options.pixal3d, let why = ImageTo3DControls.refusal(for: req, declared: nil) {
+        if !options.pixal3d, let why = ImageTo3DControls.refusal(for: req, declared: Self.stockControls) {
             throw PackageError.unsupportedRequestFeature(why)
+        }
+        // Contract 1.71.0: frame yUpFront is the Y-up export (yUpOutput / metaData "yUp"), asked for by name.
+        if !options.pixal3d, req.frame == .yUpFront {
+            if req.metaData[Trellis2RequestOptions.Key.yUp] == .bool(false) {
+                throw PackageError.unsupportedRequestFeature(
+                    "frame(\"yUpFront\") with metaData[\"yUp\"] = false — yUpFront is the Y-up export; drop one")
+            }
+            options.yUp = true
         }
         if options.pixal3d, let why = ImageTo3DControls.refusal(for: req, declared: Pixal3DPackage.controls) {
             throw PackageError.unsupportedRequestFeature(why)
@@ -851,7 +866,8 @@ public final class Trellis2Package: ModelPackage {
                 try? str.write(toFile: path, atomically: true, encoding: .utf8)
             }
         }
-        return ImageTo3DResponse(mesh: mesh)
+        // The Y-up export IS the shared yUpFront frame (whether asked for by frame or by yUp), so report it.
+        return ImageTo3DResponse(mesh: mesh, frame: options.yUp ? .yUpFront : nil)
     }
 
     // MARK: Pixal3D (AB-T-0485)

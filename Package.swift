@@ -147,6 +147,10 @@ let package = Package(
         .executableTarget(name: "simplifystress", dependencies: [
             "MLXMesh", .product(name: "MLX", package: "mlx-swift"),
         ], swiftSettings: [.interoperabilityMode(.Cxx)]),
+        // AB-T-0758: the hard-ceiling simplify's stage and damage per target on a real generated mesh.
+        .executableTarget(name: "simplifyprobe", dependencies: [
+            "MLXMesh", .product(name: "MLX", package: "mlx-swift"),
+        ], swiftSettings: [.interoperabilityMode(.Cxx)]),
         // Boundary-loop / hole-fill gate (AB-T-0386): holes sharing a vertex, flipped
         // neighbours, and optionally a real mesh through the CuMesh-style cleanup chain. CPU.
         .executableTarget(name: "meshholes", dependencies: [

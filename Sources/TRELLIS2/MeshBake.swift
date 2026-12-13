@@ -35,6 +35,11 @@ public enum UnwrapBackend: String, Sendable {
 }
 
 public enum MeshBake {
+    /// The simplify loop the bake uses: v0.21's cost-ordered `.strict` (AB-T-0758). `TRELLIS2_SIMPLIFY=unordered`
+    /// in the environment selects the pre-0.21 loop, for A/B runs only.
+    static var simplifyBase: Mesh.SimplifyConstraints {
+        ProcessInfo.processInfo.environment["TRELLIS2_SIMPLIFY"] == "unordered" ? .unordered : .strict
+    }
     static func softplus(_ x: MLXArray) -> MLXArray {   // stable: max(x,0)+log(1+exp(-|x|))
         MLX.maximum(x, 0) + MLX.log(1 + MLX.exp(-MLX.abs(x)))
     }
@@ -92,7 +97,7 @@ public enum MeshBake {
             if mesh.faceCount > targetFaces {
                 t = Date()
                 // A hard ceiling (AB-A-0265): the result never has more faces than asked for.
-                let (simplified, report) = mesh.simplify(hardCeiling: targetFaces)
+                let (simplified, report) = mesh.simplify(hardCeiling: targetFaces, base: Self.simplifyBase)
                 mesh = simplified
                 MLX.eval(mesh.vertices, mesh.faces)
                 m.simplifyS = -t.timeIntervalSinceNow; m.simplifyFaces = mesh.faceCount
@@ -134,7 +139,7 @@ public enum MeshBake {
             m.remeshS = -t.timeIntervalSinceNow; m.remeshFaces = provMesh.faceCount; m.simplifyFaces = provMesh.faceCount
             if provMesh.faceCount > targetFaces {
                 t = Date()
-                let (simplified, report) = provMesh.simplify(hardCeiling: targetFaces)   // AB-A-0265
+                let (simplified, report) = provMesh.simplify(hardCeiling: targetFaces, base: Self.simplifyBase)   // AB-A-0265
                 provMesh = simplified
                 m.simplifyStage = report.stage
                 m.simplifyDroppedComponents = report.droppedComponents

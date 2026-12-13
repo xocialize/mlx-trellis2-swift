@@ -420,6 +420,12 @@ let r5 = await refusalOf(pixPkg, ImageTo3DRequest(image: img, mode: ImageTo3DCon
                                                   cameras: [ImageTo3DCamera(fovXDegrees: 20)]))
 check("Pixal3D accepts a single-view fov (then needs weights: notLoaded)", r5?.contains("notLoaded") == true
       || r5?.hasPrefix("other") == true, r5 ?? "ran")
+// Contract 1.71.0: frame yUpFront is checked ahead of notLoaded, so the conflict and the admit are gateable offline.
+let r6 = await refusalOf(stockPkg, ImageTo3DRequest(image: img, mode: ImageTo3DContract.res1024, frame: .yUpFront,
+                                                    metaData: ["yUp": .bool(false)]))
+check("stock refuses frame yUpFront with metaData yUp=false", r6?.contains("yUpFront") == true, r6 ?? "accepted")
+let r7 = await refusalOf(stockPkg, ImageTo3DRequest(image: img, mode: ImageTo3DContract.res1024, frame: .yUpFront))
+check("stock admits frame yUpFront (then needs weights: notLoaded)", r7?.contains("notLoaded") == true, r7 ?? "ran")
 
 // ---------------------------------------------------------------------------------------------
 section("Detail-map request options (normal map, AO)")

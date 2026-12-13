@@ -408,16 +408,37 @@ map from otherwise.
 
 **`decimateFaces` is a ceiling (v0.12.1).** The result never has more faces than asked for, for any
 target in 1,000…2,000,000 (`Mesh.simplify(hardCeiling:)`, AB-A-0265). The first pass is the plain
-QEM simplify, so a mesh that lands under its target there is byte-identical to v0.12.0. Only if the
-simplify stalls above the target does it continue, relaxing one guard per stage, in this order:
+QEM simplify. Only if it stalls above the target does it continue, relaxing one guard per stage, in this order:
 1. more rounds;
-2. boundary edges become collapsible;
-3. no normal-flip guard;
-4. no link condition;
-5. then it drops the smallest connected components;
-6. as a last resort, it drops the smallest-area faces.
+2. floaters dropped and the reduction restarted (v0.21.0, see below);
+3. boundary edges become collapsible;
+4. no normal-flip guard;
+5. no link condition;
+6. then it drops the smallest connected components;
+7. as a last resort, it drops the smallest-area faces.
 
-The metrics record names the stage that met the target (`bake_simplify_stage`).
+The metrics record names the stage that met the target (`bake_simplify_stage`) and the components dropped
+(`bake_simplify_dropped_components`).
+
+**Thin shells survive deep cuts (v0.21.0, AB-T-0758).** Before 0.21, each simplify round collapsed every local
+cost minimum whatever its cost, with quadrics rebuilt from the current faces, and edges around walls the DC remesh
+had fused (a brim thinner than a cell) were locked by the link condition. A thin hat brim wore away in the first pass
+and the relaxed stages shredded it: 11 of 16 trial accessories lost 35–74 % of their surface at 2,000 faces.
+`SimplifyConstraints.strict` is now:
+- **cost-ordered**: a round picks from the cheapest edges the target still needs (a pool of 4×), applies them
+  cheapest first, and breaks ties on a hash of the edge id so flat areas don't cluster;
+- **accumulated quadrics** (area-weighted input planes, summed on collapse, carried across the ceiling's stages);
+- a **link penalty** next to existing non-manifold edges: such an edge costs 4× its error instead of being excluded.
+  Elsewhere the condition still excludes, so a manifold mesh stays manifold;
+- same-winding **duplicate faces** dropped (opposite-winding copies are the two sides of a sheet and stay);
+- **floaters** (components under 0.1 % of the area, smallest first, 2 % of the area at most) dropped up front when,
+  at about 8 faces each, they would take more than a tenth of the target. Only a mesh over its target is touched.
+
+On the 16 trial meshes all are ≤ 1.4 % lost at 4,000 faces and 12 are ≤ 1 % at 2,000; the fox sweep is better at
+every target and meets it in the strict stage; results are deterministic (AB-R-1291). Simplify costs 2–3.5× more
+(about 3.7 s on a 500k-face remesh). Results differ from v0.20.0 and earlier: `SimplifyConstraints.unordered` is the
+old loop, and `TRELLIS2_SIMPLIFY=unordered` in the environment makes the bake use it (A/B runs only).
+`swift run -c release simplifyprobe IN.glb OUTDIR T…` compares the two on a mesh.
 
 **Weights load at prepare (v0.12.1).** Each safetensors file is materialized when it is loaded, and a
 lane (`tierCeiling`) loads its tier's flows in `load()`. That keeps disk reads out of the GPU command
@@ -691,6 +712,7 @@ picked upstream, so apps lost the leak fix.
 - `Sources/pixal3deval/` — renders a Pixal3D GLB through its camera and scores it against the photo (IoU, colour); `--original` projects it onto the original picture with the returned camera and crop, `--crop-check` round-trips the crop on the CPU, `--render-ortho` makes an orthographic picture of a GLB (v0.19.0).
 - `Tools/pixal3d/` — Pixal3D weight and golden converters.
 - `Sources/meshbake/` — end-to-end mesh+texture demo (`swift run -c release meshbake`).
+- `Sources/simplifyprobe/` — the simplify loops side by side on a GLB or PLY, with each stage and the mesh topology (v0.21.0).
 
 ## Build & run
 

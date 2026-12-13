@@ -431,6 +431,17 @@ frame, not in the input camera's frame. A frontal photo is therefore what a came
 a 3/4 photo still comes out facing +Z. A silhouette sweep over the shoe put the photo's camera at
 60° yaw and 30° elevation.
 
+**The shared frame `yUpFront` (v0.20.0; contract 1.71.0, AB-A-0403).** The stock surface declares
+`outputFrames: [.yUpFront]` (`Trellis2Package.stockControls`). A request with `frame: .yUpFront` turns on the
+Y-up export, the same as `yUp: true`, and the response reports `frame: .yUpFront` whenever the mesh is Y-up.
+This is the frame a refiner that takes a guide mesh in `yUpFront` reads, Direct3D-V3 for one, so a host chains
+the two by declaration: TRELLIS.2 with `frame: .yUpFront`, then the refiner with `guideMesh: (mesh, .yUpFront)`.
+The scale is TRELLIS.2's own [-0.5, 0.5], and `yUpFront` leaves scale and centre unspecified. Rules:
+- `frame: .yUpFront` together with `metaData["yUp"] = false` is refused, because it asks for both frames.
+- With `yUpOutput: true` in the configuration, the response says `.yUpFront` even if the request said
+  `.front`: the frame reported is the frame the mesh is in.
+- The Pixal3D mode declares no output frame. Its mesh is camera-relative, so `yUpFront` is refused there.
+
 **Determinism.** The same image, options and lane give the same GLB bytes, within one process and
 across processes. That was checked at res512 and res1024. Two GPU scatter-adds used to sum in
 thread order, and float addition is not associative:
@@ -662,7 +673,8 @@ proven at. If the sheet stays orthographic, declaring 20° still beats declaring
 
 ## Engine and mlx-swift pins
 
-From v0.15.0 the package needs mlx-engine-swift `from: "0.79.0"` (contract 1.64.0: typed imageTo3D cameras,
+From v0.20.0 the package needs mlx-engine-swift `from: "0.87.0"` (contract 1.71.0: the imageTo3D guide mesh and the
+shared `yUpFront` frame). From v0.15.0 to v0.19.0 it needed `from: "0.79.0"` (contract 1.64.0: typed imageTo3D cameras,
 for `Pixal3DPackage`). From v0.11.0 to v0.14.0 it needed `from: "0.74.1"`, and the fleet's mlx-swift fork,
 `xocialize/mlx-swift` `from: "0.32.4"`. The fork is upstream 0.32.3 plus ml-explore/mlx-swift#501,
 the quantized-load leak fix (AB-D-0208).

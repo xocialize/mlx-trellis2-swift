@@ -95,12 +95,17 @@ do {
     var matting: Trellis2Matting? = nil
     var mattePkgID: PackageID? = nil
     if env["MATTING"]?.lowercased() != "off" {
-        // The engine stamps its store's root over the configuration's, so the folder has to be the engine's store. Default:
-        // the Gaea plugin's. WEIGHTS_DIR still decides where TRELLIS.2 loads from.
+        // BiRefNet's file is passed directly: the engine stamps its own store's root over the configuration's, and binding
+        // a store here would write install markers for weights that came from WEIGHTS_DIR. Default: the Gaea plugin's folder.
         let modelsRoot = env["MODELS_ROOT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? URL.applicationSupportDirectory.appending(path: "MLXEngine/Models", directoryHint: .isDirectory)
-        await engine.useModelStore(ModelStore(root: modelsRoot))
-        let matteID = try await engine.register(BiRefNetPackage.registration, configuration: BiRefNetConfiguration())
+        let store = ModelStore(root: modelsRoot), repo = "mlx-community/BiRefNet-fp16"
+        let weights = [store.snapshotDirectory(for: repo, revision: nil), store.directory(for: repo)]
+            .compactMap { $0?.appending(path: "model.safetensors") }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+        guard let weights else { fatalError("no \(repo) under \(modelsRoot.path): set MODELS_ROOT, or MATTING=off") }
+        let matteID = try await engine.register(BiRefNetPackage.registration,
+                                                configuration: BiRefNetConfiguration(fastWeightsURL: weights))
         mattePkgID = matteID
         let tMat = Date()
         _ = try await engine.prepare(.matting, package: matteID)

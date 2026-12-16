@@ -95,10 +95,12 @@ do {
     var matting: Trellis2Matting? = nil
     var mattePkgID: PackageID? = nil
     if env["MATTING"]?.lowercased() != "off" {
-        let modelsRoot = env["MODELS_ROOT"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Development/MLXModelStore")
-        let matteID = try await engine.register(BiRefNetPackage.registration,
-                                                configuration: BiRefNetConfiguration(modelsRootDirectory: modelsRoot))
+        // The engine stamps its store's root over the configuration's, so the folder has to be the engine's store. Default:
+        // the Gaea plugin's. WEIGHTS_DIR still decides where TRELLIS.2 loads from.
+        let modelsRoot = env["MODELS_ROOT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? URL.applicationSupportDirectory.appending(path: "MLXEngine/Models", directoryHint: .isDirectory)
+        await engine.useModelStore(ModelStore(root: modelsRoot))
+        let matteID = try await engine.register(BiRefNetPackage.registration, configuration: BiRefNetConfiguration())
         mattePkgID = matteID
         let tMat = Date()
         _ = try await engine.prepare(.matting, package: matteID)

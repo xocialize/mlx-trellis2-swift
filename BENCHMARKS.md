@@ -72,6 +72,12 @@ offline fallback. MATTED baseline (threshold-matte era):
 Matting crops-to-bbox (raises tokens on clean assets, lowers them on contaminated
 ones) — never compare matted-vs-unmatted timings.
 
+**BiRefNet version (2026-12-16, AB-T-0761):** every matted row in this file up to v0.21.0 used mlx-birefnet-swift 0.2.0,
+which ran in training mode and over-segments (fixed in 0.3.0). The runner now resolves 0.4.3, like the demo app and the
+Gaea plugin, and its mattes are the plugin's pixel for pixel on three pictures. Token counts and times of raw (unmatted)
+inputs may shift; inputs with their own alpha give the same GLB as before. `MODELS_ROOT` now sets the engine's model store;
+its default is `~/Library/Application Support/MLXEngine/Models`.
+
 **Canonical v0.9.2+ baseline (BiRefNet matting, res1024, raw corpus inputs):**
 shoes 8,849 tok/195 s · top 11,202/295 · skirt 20,598/858 · dress 21,531/928 ·
 hair 24,016/1023 (top/shoes first-run-clean; rest soaked). Matting ≈ 0.4 s/view

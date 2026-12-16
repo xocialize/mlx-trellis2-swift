@@ -38,8 +38,9 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "0.9.0"),
         // Foreground matting for the run-engine harness driver ONLY (raw white-bg corpus inputs
         // otherwise leak background slabs/color shifts into the mesh — BENCHMARKS.md). The library
-        // targets stay dependency-free (C13); only trellis2-run-engine links MLXBiRefNet.
-        .package(url: "https://github.com/xocialize/mlx-birefnet-swift.git", from: "0.2.0"),
+        // targets stay dependency-free (C13); only trellis2-run-engine links MLXBiRefNet. 0.4.3 is what the demo app and
+        // the Gaea plugin ship; before 0.3.0 the model ran in training mode and over-segmented (AB-T-0761).
+        .package(url: "https://github.com/xocialize/mlx-birefnet-swift.git", from: "0.4.3"),
     ],
     targets: [
         .target(

@@ -166,6 +166,7 @@ let package = Package(
         // (register → prepare → run → decode Mesh → GLB) on a real image. Real weights, GPU stream.
         .executableTarget(name: "trellis2-run-engine", dependencies: [
             "Trellis2Kit",
+            "TRELLIS2",
             .product(name: "MLXServeCore", package: "mlx-engine-swift"),
             .product(name: "MLXToolKit", package: "mlx-engine-swift"),
             .product(name: "MLX", package: "mlx-swift"),

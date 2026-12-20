@@ -4,6 +4,7 @@ import MLXToolKit
 import MLXServeCore
 import MLXBiRefNet
 import Trellis2Kit
+import TRELLIS2
 
 // Engine-driven GPU end-to-end driver (mlx-swift-integration Stage-2 step 7).
 //
@@ -23,6 +24,8 @@ import Trellis2Kit
 //   HR_RES       512 (default) / 1024 / 1536
 //   EXTRA_VIEWS  comma-separated PNG/JPEG paths passed as `additionalViews` (multi-view conditioning)
 //   EXTRA_VIEWS_SCOPE  all (default) / texture — `additionalViewsScope`: which stages the views condition
+//   STAGE_PEAKS=1  per-stage memory: MLX GPU peak and phys_footprint peak inside each pipeline stage, plus
+//                  MLX active memory at its end; printed as a table and written to <OUT_GLB>.stages.json
 
 setvbuf(stdout, nil, _IONBF, 0)
 func gb(_ bytes: UInt64) -> String { String(format: "%.2f GB", Double(bytes) / 1e9) }
@@ -41,8 +44,27 @@ func physFootprintGB() -> Double {
 nonisolated(unsafe) var peakPhys = 0.0
 let physTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "phys"))
 physTimer.schedule(deadline: .now(), repeating: .milliseconds(200))
-physTimer.setEventHandler { peakPhys = max(peakPhys, physFootprintGB()) }
+nonisolated(unsafe) var stagePhys = 0.0   // phys peak since the last stage mark (STAGE_PEAKS)
+physTimer.setEventHandler { let p = physFootprintGB(); peakPhys = max(peakPhys, p); stagePhys = max(stagePhys, p) }
 physTimer.resume()
+
+// STAGE_PEAKS=1: per-stage memory (AB-R-1310). Each mark closes the stage that just ended: the MLX peak
+// and the sampled phys peak since the previous mark, then both reset. "pre" closes everything before
+// generate (weight loads, matting, DINOv3 conditioning). The run's whole GPU peak is the max over stages.
+struct StageMem { let name: String; let gpuPeak: Double; let activeEnd: Double; let cacheEnd: Double; let physPeak: Double; let physEnd: Double; let t: Double }
+nonisolated(unsafe) var stageMems: [StageMem] = []
+nonisolated(unsafe) var stageT0 = Date()
+let stagePeaksOn = ProcessInfo.processInfo.environment["STAGE_PEAKS"] == "1"
+if stagePeaksOn {
+    Memory.peakMemory = 0; stagePhys = physFootprintGB(); stageT0 = Date()
+    Trellis2Pipeline.stageHook = { name in
+        let now = physFootprintGB()
+        stageMems.append(StageMem(name: name, gpuPeak: Double(Memory.peakMemory) / 1e9,
+                                  activeEnd: Double(Memory.activeMemory) / 1e9, cacheEnd: Double(Memory.cacheMemory) / 1e9,
+                                  physPeak: max(stagePhys, now), physEnd: now, t: -stageT0.timeIntervalSinceNow))
+        Memory.peakMemory = 0; stagePhys = now; stageT0 = Date()
+    }
+}
 
 let env = ProcessInfo.processInfo.environment
 let here = FileManager.default.currentDirectoryPath
@@ -210,8 +232,23 @@ do {
         }
     }
 
+    let gpuPeakRun = stagePeaksOn ? max(stageMems.map(\.gpuPeak).max() ?? 0, Double(Memory.peakMemory) / 1e9)
+                                  : Double(Memory.peakMemory) / 1e9
     print(String(format: "[engine] run OK in %.0fs | GPU peak %.2f GB | peak phys %.2f GB",
-                 -tRun.timeIntervalSinceNow, Double(Memory.peakMemory)/1e9, peakPhys))
+                 -tRun.timeIntervalSinceNow, gpuPeakRun, peakPhys))
+    if stagePeaksOn {
+        print("================ STAGE MEMORY (GB; peak inside the stage, active/phys at its end) ================")
+        print("  stage          secs   gpuPeak  activeEnd  cacheEnd  physPeak  physEnd")
+        for m in stageMems {
+            print(String(format: "  %-12@ %6.1f   %7.2f  %9.2f  %8.2f  %8.2f  %7.2f",
+                         m.name as NSString, m.t, m.gpuPeak, m.activeEnd, m.cacheEnd, m.physPeak, m.physEnd))
+        }
+        let rows = stageMems.map { ["stage": $0.name, "seconds": $0.t, "gpu_peak_gb": $0.gpuPeak, "active_end_gb": $0.activeEnd,
+                                    "cache_end_gb": $0.cacheEnd, "phys_peak_gb": $0.physPeak, "phys_end_gb": $0.physEnd] as [String: Any] }
+        try JSONSerialization.data(withJSONObject: ["stages": rows, "gpu_peak_gb": gpuPeakRun, "phys_peak_gb": peakPhys],
+                                   options: [.prettyPrinted, .sortedKeys])
+            .write(to: URL(fileURLWithPath: outGLB + ".stages.json"))
+    }
     // Post-run resident: the tier's lazily loaded flow DiTs are cached now; drop MLX's buffer pool
     // so phys shows what stays resident between jobs (BiRefNet included).
     MLX.Memory.clearCache()

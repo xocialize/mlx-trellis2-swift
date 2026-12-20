@@ -365,6 +365,21 @@ Measurement setup:
 - Resident is phys after a run with MLX's cache cleared, BiRefNet included. The table is also in
   `Trellis2Footprint`.
 
+**Where the peak is (2026-12-20, AB-R-1310).** `trellis2-run-engine` with `STAGE_PEAKS=1` records
+each stage's MLX peak and sampled `phys_footprint` peak (`Trellis2Pipeline.stageHook`, nil by default).
+bf16 flows, matting off, M5 Max, one fresh process per case, GB:
+
+| Case (HR tokens) | flows (SS, shape LR/HR, tex) | shape decode | tex decode | mesh bake | run peak phys |
+|---|---|---|---|---|---|
+| hair res1024 (23,421) | 18.0–25.1 | **45.6** | **46.9** | 26.7 | 52.0 |
+| shoes res1536 (27,454) | 18.0–23.6 | **52.6** | **54.1** | 27.7 | 60.1 |
+| dress res1536 → 1152 (28,897) | 18.0–24.2 | **53.3** | **54.8** | 26.9 | 61.0 |
+
+The columns are MLX GPU peaks inside the stage. Weights and carried tensors hold about 17–19 GB
+throughout, so the flows add only 4–7 GB of activation; the two decoders add 28–36 GB. The decoders set
+the peak in every case, about 30 GB above any other stage. With `STAGE_PEAKS=1` the metrics record's
+`gpu_peak_bytes` covers only the last stage (the hook resets MLX's peak): read the stage table instead.
+
 **A host that schedules against one memory budget registers one lane per tier**,
 `Trellis2Configuration.lane(ImageTo3DContract.res1024)` and so on:
 - A lane sets `defaultMode` and `tierCeiling` to its tier.

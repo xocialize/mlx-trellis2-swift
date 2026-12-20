@@ -22,6 +22,12 @@ public final class Trellis2Pipeline {
     let texDec: ShapeSlatDecoder     // FlexiDualGrid decoder w/ 6-ch (PBR) output weights
     let dino: DINOv3                 // image conditioning (ViT-L/16)
 
+    /// Called after each `generate` stage's eval barrier with the stage's name, for per-stage memory
+    /// measurement (`trellis2-run-engine` with `STAGE_PEAKS=1`). Nil (the default) costs nothing and
+    /// changes nothing. Names: pre, ss, shape_lr, upsample, shape_hr, shape_decode, tex_flow,
+    /// tex_decode, meshbake, end.
+    nonisolated(unsafe) public static var stageHook: ((String) -> Void)?
+
     /// The four SLat flow DiTs, keyed by stage×resolution. Lazily loaded (see `flow(_:)`).
     public enum FlowKind: String, CaseIterable, Sendable {
         case shape512, shape1024, tex512, tex1024
@@ -191,6 +197,7 @@ public final class Trellis2Pipeline {
                          remeshRes: Int? = nil, seed: UInt64 = 0,
                          structureGate: StructureGate? = nil,      // nil = off (parity tools, golden noise)
                          log: (String) -> Void = { print($0) }) throws -> (mesh: BakedMesh, hrResolution: Int, metrics: Trellis2StageMetrics) {
+        Self.stageHook?("pre")
         // Bound flow residency to this tier's working set.
         releaseFlows(keeping: Self.flowKinds(for: tier))
 
@@ -237,6 +244,7 @@ public final class Trellis2Pipeline {
             return (zs, coords, sampleS, -t.timeIntervalSinceNow)     // [1b] SS decoder → coords
         }
         let coords = ss.coords, runSeed = ss.seed
+        Self.stageHook?("ss")
         var t = Date()
         log("  [1] sparse structure: \(coords.dim(0)) voxels @32³ (\(String(format: "%.1f", metrics.ssSampleS + metrics.ssDecodeS))s)")
 
@@ -253,6 +261,7 @@ public final class Trellis2Pipeline {
         metrics.shapeSlatS = -t.timeIntervalSinceNow
         metrics.shapeTokens = coords.dim(0)
         metrics.hrTokens = coords.dim(0)   // overwritten below on the cascade tiers
+        Self.stageHook?("shape_lr")
         log("  [2] \(tier.isCascade ? "LR " : "")shape SLat sampled: \(coords.dim(0)) tokens (\(String(format: "%.1f", metrics.shapeSlatS))s)")
 
         // 2b) cascade: "upsample" = the shape DECODER's forward-output coords on the LR slat
@@ -295,6 +304,7 @@ public final class Trellis2Pipeline {
                 upCoords: upCoords, lrResolution: 512, targetResolution: tier.targetResolution,
                 maxNumTokens: tokenCap, hardMaxTokens: ceiling)
             MLX.eval(hrCoords)
+            Self.stageHook?("upsample")
             metrics.upsampleRequantizeS = -t.timeIntervalSinceNow
             metrics.hrTokens = hrCoords.dim(0)
             if hrResolution != tier.targetResolution {
@@ -310,6 +320,7 @@ public final class Trellis2Pipeline {
                 rescaleT: 3.0, negEvery: slatNegEvery)
             MLX.eval(shapeSlat)
             metrics.shapeSlatHrS = -t.timeIntervalSinceNow
+            Self.stageHook?("shape_hr")
             log("  [2c] HR shape SLat sampled: \(hrCoords.dim(0)) tokens (\(String(format: "%.1f", metrics.shapeSlatHrS ?? 0))s)")
         }
         // CFG samplers done; tex (CFG-free, single forward) runs at `texSDPA`,
@@ -324,6 +335,7 @@ public final class Trellis2Pipeline {
         MLX.eval(shapeOut.feats, shapeOut.coords)
         metrics.shapeDecodeS = -t.timeIntervalSinceNow
         metrics.decodedVoxels = shapeOut.count
+        Self.stageHook?("shape_decode")
         log("  [3] shape decoded: \(shapeOut.count) voxels (\(String(format: "%.1f", metrics.shapeDecodeS))s)")
 
         // 4-5) texture: tex SLat sampler (concat_cond=shape_slat, no CFG) → tex decode → base
@@ -342,6 +354,7 @@ public final class Trellis2Pipeline {
                 concatCond: shapeSlat, steps: steps, guidanceStrength: 1.0, guidanceRescale: 0.0, guidanceInterval: (0.6, 0.9), rescaleT: 3.0)
             MLX.eval(texSlat)
             metrics.texSlatS = -t.timeIntervalSinceNow
+            Self.stageHook?("tex_flow")
             log("  [4] tex SLat sampled (\(String(format: "%.1f", metrics.texSlatS ?? 0))s)")
             t = Date()
             let texSlatDenorm = texSlat * texStd + texMean
@@ -354,6 +367,7 @@ public final class Trellis2Pipeline {
                 metallicRoughness = mr
             }
             metrics.texDecodeS = -t.timeIntervalSinceNow
+            Self.stageHook?("tex_decode")
             log("  [5] tex decoded: \(texOut.count) voxels (\(String(format: "%.1f", metrics.texDecodeS ?? 0))s)")
         } else {
             baseColor = MLXArray.zeros([shapeOut.count, 3]) + 0.5   // flat gray, geometry-only
@@ -369,6 +383,7 @@ public final class Trellis2Pipeline {
                                      backend: unwrapBackend, texMetallicRoughness: metallicRoughness,
                                      detailMaps: detailMaps, log: log)
         metrics.meshbakeS = -t.timeIntervalSinceNow
+        Self.stageHook?("meshbake")
         metrics.bake = bakeMetrics
         var baked = bakedInit
 
@@ -383,6 +398,7 @@ public final class Trellis2Pipeline {
         }
         metrics.yupS = -t.timeIntervalSinceNow
         metrics.hrResolution = hrResolution
+        Self.stageHook?("end")
         return (baked, hrResolution, metrics)
     }
 }

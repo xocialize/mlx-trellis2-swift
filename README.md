@@ -386,22 +386,31 @@ peak without changing a byte. The decoder is a sparse CNN: every op is per row e
 neighbour gather, which reads the whole input through the 27-entry table. So each ConvNeXt block, each
 up-block and the output layer run on blocks of 2^18 output rows against the whole input, with the same
 kernels in the same order per row, and each conv materializes its sum after every kernel offset. No
-halo and no spatial tiles. Float32 GEMM tiles are picked by size class (M·N ≥ 2^20), and every chunk
-keeps at least 2^18 rows, so it stays in the full matmul's class. Shoes res1536, same settings as the
-table above:
+halo and no spatial tiles. Every chunk keeps at least 2^18 rows, so each matmul gets the same kernel and
+tiles as the unchunked one. On the M5 Max, float32 (TF32 on) runs MLX's NAX GEMM, whose tiles depend only
+on whether N > M and on K. The classic steel GEMM picks by M·N ≥ 2^20, and every chunk passes that too.
+Identity is checked by comparing bytes, not assumed. Same settings as the table above; phys peaks in
+GB, default → `lowMemoryDecode`:
 
-| | shape decode | tex decode | run peak phys | shape / tex decode time |
+| Case | shape decode | tex decode | whole run | GLB |
 |---|---|---|---|---|
-| default | 52.6 GB (phys 58.6) | 54.1 GB (phys 60.1) | 60.1 GB | 37.2 / 38.5 s |
-| `lowMemoryDecode` | 30.0 GB (phys 33.7) | 31.4 GB (phys 35.5) | 35.5 GB | 38.9 / 36.4 s |
+| hair res1024 | 50.6 → 31.4 | 52.0 → 33.7 | 52.0 → 33.7 | identical |
+| shoes res1536 | 58.6 → 33.7 | 60.1 → 35.5 | 60.1 → 35.5 | identical |
+| dress res1536 → 1152 | 60.3 → 34.0 | 61.0 → 36.5 | 61.0 → 36.5 | identical |
+| hair res512 | 24.0 → 20.0 | 25.0 → 21.1 | 25.0 → 25.6 | identical |
+| shoes res512 | 20.3 → 18.5 | 22.0 → 19.8 | 23.8 → 24.7 | identical |
 
-- The GLB is byte-identical (`cmp`), and so are the shape decoder's feats, coords and four
-  subdivision masks and the tex decoder's feats (`decodeprobe compare`).
+- At res1024/1536 the decoders' MLX peaks fall from 45.6–54.8 GB to 27.7–31.5 GB. Decode times are
+  about the same (shoes 37.2 / 38.5 s → 38.9 / 36.4 s; hair 31.8 / 33.1 → 27.1 / 27.1 s).
+- At res512 the mesh bake sets the peak, so the whole run does not get smaller.
+- The shape decoder's feats, coords and four subdivision masks are byte-identical, and so are the tex
+  decoder's feats (`decodeprobe compare`, shoes res1536).
 - `decodeprobe` (decoders only, inputs saved by `DUMP_DECODER_INPUTS=<dir>`) puts the worst block,
   the last up-block, at 15.5 / 17.1 GB against 53.9 / 51.3 GB.
 - Phys runs about 4 GB above the MLX peak in the decoder stages. The host-side neighbour table for
-  11.8M voxels is the likely part, unmeasured.
-- Lane charges are unchanged: the option is off by default, and only shoes res1536 is measured.
+  10–12M voxels is the likely part, unmeasured. After it, the mesh bake (about 32 GB phys at res1536)
+  and the flows held through the decoders (about 8 GB in bf16) are what's left.
+- Off by default. Lane charges are unchanged, and the stock fp32-flow lanes are unmeasured with it.
   `TexturingPipeline`'s tex decoder does not take the option.
 
 **A host that schedules against one memory budget registers one lane per tier**,

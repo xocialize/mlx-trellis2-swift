@@ -380,6 +380,30 @@ throughout, so the flows add only 4–7 GB of activation; the two decoders add 2
 the peak in every case, about 30 GB above any other stage. With `STAGE_PEAKS=1` the metrics record's
 `gpu_peak_bytes` covers only the last stage (the hook resets MLX's peak): read the stage table instead.
 
+**Low-memory decode (v0.22.0, opt-in; AB-R-1310).** `Trellis2Pipeline.lowMemoryDecode` /
+`Trellis2Configuration.lowMemoryDecode` (`DECODE_LOW_MEMORY=1` in `trellis2-run-engine`) lowers that
+peak without changing a byte. The decoder is a sparse CNN: every op is per row except the conv's
+neighbour gather, which reads the whole input through the 27-entry table. So each ConvNeXt block, each
+up-block and the output layer run on blocks of 2^18 output rows against the whole input, with the same
+kernels in the same order per row, and each conv materializes its sum after every kernel offset. No
+halo and no spatial tiles. Float32 GEMM tiles are picked by size class (M·N ≥ 2^20), and every chunk
+keeps at least 2^18 rows, so it stays in the full matmul's class. Shoes res1536, same settings as the
+table above:
+
+| | shape decode | tex decode | run peak phys | shape / tex decode time |
+|---|---|---|---|---|
+| default | 52.6 GB (phys 58.6) | 54.1 GB (phys 60.1) | 60.1 GB | 37.2 / 38.5 s |
+| `lowMemoryDecode` | 30.0 GB (phys 33.7) | 31.4 GB (phys 35.5) | 35.5 GB | 38.9 / 36.4 s |
+
+- The GLB is byte-identical (`cmp`), and so are the shape decoder's feats, coords and four
+  subdivision masks and the tex decoder's feats (`decodeprobe compare`).
+- `decodeprobe` (decoders only, inputs saved by `DUMP_DECODER_INPUTS=<dir>`) puts the worst block,
+  the last up-block, at 15.5 / 17.1 GB against 53.9 / 51.3 GB.
+- Phys runs about 4 GB above the MLX peak in the decoder stages. The host-side neighbour table for
+  11.8M voxels is the likely part, unmeasured.
+- Lane charges are unchanged: the option is off by default, and only shoes res1536 is measured.
+  `TexturingPipeline`'s tex decoder does not take the option.
+
 **A host that schedules against one memory budget registers one lane per tier**,
 `Trellis2Configuration.lane(ImageTo3DContract.res1024)` and so on:
 - A lane sets `defaultMode` and `tierCeiling` to its tier.
@@ -727,6 +751,7 @@ picked upstream, so apps lost the leak fix.
 - `Sources/pixal3deval/` — renders a Pixal3D GLB through its camera and scores it against the photo (IoU, colour); `--original` projects it onto the original picture with the returned camera and crop, `--crop-check` round-trips the crop on the CPU, `--render-ortho` makes an orthographic picture of a GLB (v0.19.0).
 - `Tools/pixal3d/` — Pixal3D weight and golden converters.
 - `Sources/meshbake/` — end-to-end mesh+texture demo (`swift run -c release meshbake`).
+- `Sources/decodeprobe/` — the decoders alone on saved inputs: MLX peak per block, and byte comparison of two decodes (v0.22.0).
 - `Sources/simplifyprobe/` — the simplify loops side by side on a GLB or PLY, with each stage and the mesh topology (v0.21.0).
 
 ## Build & run

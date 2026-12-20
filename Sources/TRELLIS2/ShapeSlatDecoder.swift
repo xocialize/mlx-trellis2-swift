@@ -46,7 +46,11 @@ public enum SparseOps {
     }
 
     /// Submanifold conv via a precomputed neighbor map. weight [Co,3,3,3,Ci].
-    public static func conv(_ feats: MLXArray, _ weight: MLXArray, _ bias: MLXArray, _ map: NeighborMap27) -> MLXArray {
+    /// `evalEach` materializes the running sum after every kernel offset: the same kernels on the
+    /// same shapes in the same order (so the same bytes), but only one [T,Ci] gather is alive at a
+    /// time instead of whatever the lazy graph schedules together (AB-R-1310: the decoder peak).
+    public static func conv(_ feats: MLXArray, _ weight: MLXArray, _ bias: MLXArray, _ map: NeighborMap27,
+                            evalEach: Bool = false) -> MLXArray {
         let Co = weight.dim(0), Ci = weight.dim(4)
         let featsPad = MLX.concatenated([feats, MLXArray.zeros([1, Ci], dtype: feats.dtype)], axis: 0)
         let weightR = weight.reshaped([Co, 27, Ci])
@@ -54,6 +58,7 @@ public enum SparseOps {
         for k in 0..<27 {
             let gathered = featsPad.take(map.table[0..., k], axis: 0)       // [T,Ci]
             out = out + matmul(gathered, weightR[0..., k, 0...].reshaped([Co, Ci]).transposed())
+            if evalEach { MLX.eval(out) }
         }
         return out + bias
     }
@@ -109,6 +114,14 @@ public final class ShapeSlatDecoder {
         (1024, 4, 512), (512, 16, 256), (256, 8, 128), (128, 4, 64), (64, 0, nil),
     ]
 
+    /// Called after each block's eval barrier with a label and the current voxel count, for memory
+    /// measurement (`decodeprobe`). Nil by default: costs nothing, changes nothing.
+    public var trace: ((String, Int) -> Void)?
+
+    /// Low-memory decode (AB-R-1310): every sparse conv materializes its sum per kernel offset.
+    /// Scheduling only — same kernels, shapes and order — so the output is meant to be byte-identical.
+    public var lowMemory = false
+
     public init(weights: [String: MLXArray]) {
         var m = [String: MLXArray]()
         for (k, v) in weights { m[k] = v.asType(.float32) }
@@ -116,7 +129,8 @@ public final class ShapeSlatDecoder {
     }
 
     private func convNeXt(_ x: SparseTensor, _ p: String, _ map: NeighborMap27) -> SparseTensor {
-        var h = SparseOps.conv(x.feats, w["\(p).conv.weight"]!, w["\(p).conv.bias"]!, map)
+        if lowMemory && rowChunks(x.count).count > 1 { return convNeXtLow(x, p, map) }
+        var h = SparseOps.conv(x.feats, w["\(p).conv.weight"]!, w["\(p).conv.bias"]!, map, evalEach: lowMemory)
         h = layerNorm32(h, weight: w["\(p).norm.weight"], bias: w["\(p).norm.bias"])
         h = SparseOps.linear(h, w["\(p).mlp.0.weight"]!, w["\(p).mlp.0.bias"]!)
         h = SparseOps.silu(h)
@@ -128,18 +142,123 @@ public final class ShapeSlatDecoder {
     /// `guidedMask` (Int32 [N,8], active != 0) overrides the learned subdivision when provided.
     private func upBlock(_ x: SparseTensor, _ p: String, ch: Int, out: Int, mapCur: NeighborMap27, guidedMask: MLXArray? = nil)
         -> (SparseTensor, NeighborMap27, MLXArray) {
+        if lowMemory { return upBlockLow(x, p, ch: ch, out: out, mapCur: mapCur, guidedMask: guidedMask) }
         let subdiv = guidedMask ?? SparseOps.linear(x.feats, w["\(p).to_subdiv.weight"]!, w["\(p).to_subdiv.bias"]!)
         let mask = (subdiv .> 0).asType(.int32)     // subdivision decisions used (for tex-decoder guidance)
         var h = SparseOps.silu(layerNorm32(x.feats, weight: w["\(p).norm1.weight"], bias: w["\(p).norm1.bias"]))
-        h = SparseOps.conv(h, w["\(p).conv1.weight"]!, w["\(p).conv1.bias"]!, mapCur)   // [N, out*8]
+        h = SparseOps.conv(h, w["\(p).conv1.weight"]!, w["\(p).conv1.bias"]!, mapCur, evalEach: lowMemory)   // [N, out*8]
         let topo = C2STopology(coords: x.coords, subdivLogits: subdiv)
         let hC = topo.apply(h)                 // [M, out]
         let xC = topo.apply(x.feats)           // [M, ch/8]
         let mapNew = NeighborMap27(topo.newCoords)
         var h2 = SparseOps.silu(layerNorm32(hC))   // norm2 non-affine
-        h2 = SparseOps.conv(h2, w["\(p).conv2.weight"]!, w["\(p).conv2.bias"]!, mapNew)
+        h2 = SparseOps.conv(h2, w["\(p).conv2.weight"]!, w["\(p).conv2.bias"]!, mapNew, evalEach: lowMemory)
         let skip = SparseOps.repeatInterleave(xC, out / (ch / 8))
         return (SparseTensor(feats: h2 + skip, coords: topo.newCoords), mapNew, mask)
+    }
+
+    // MARK: low-memory decode (AB-R-1310)
+    //
+    // Every op here is per row except the conv's neighbour gather, which reads the whole input through
+    // the table. So each block is computed on blocks of OUTPUT rows against the whole input, with the
+    // same kernels in the same order per row. Float32 GEMM tiles are chosen by size class
+    // (M·N ≥ 2^20 = "large"); every chunk keeps ≥ 2^18 rows, so it stays in the class of the full
+    // matmul and the bytes do not change (checked by decodeprobe, P1/P2 in the plan).
+
+    /// Rows per chunk in low-memory mode; the last chunk takes the remainder (size in [c, 2c)).
+    static let lowMemoryChunkRows = 1 << 18
+
+    func rowChunks(_ n: Int) -> [Range<Int>] {
+        let c = Self.lowMemoryChunkRows
+        guard lowMemory, n >= 2 * c else { return [0..<n] }
+        var r = [Range<Int>](); var s = 0
+        while n - s >= 2 * c { r.append(s..<(s + c)); s += c }
+        r.append(s..<n)
+        return r
+    }
+
+    private static func padded(_ feats: MLXArray) -> MLXArray {
+        let p = MLX.concatenated([feats, MLXArray.zeros([1, feats.dim(1)], dtype: feats.dtype)], axis: 0)
+        MLX.eval(p)
+        return p
+    }
+
+    /// `SparseOps.conv` for output rows `rows` only. `featsPad` is the whole input plus the zero row.
+    private static func convRows(_ featsPad: MLXArray, _ weight: MLXArray, _ bias: MLXArray,
+                                 _ map: NeighborMap27, _ rows: Range<Int>) -> MLXArray {
+        let Co = weight.dim(0), Ci = weight.dim(4)
+        let weightR = weight.reshaped([Co, 27, Ci])
+        let tbl = map.table[rows.lowerBound ..< rows.upperBound]
+        var out = MLXArray.zeros([rows.count, Co], dtype: featsPad.dtype)
+        for k in 0..<27 {
+            let gathered = featsPad.take(tbl[0..., k], axis: 0)
+            out = out + matmul(gathered, weightR[0..., k, 0...].reshaped([Co, Ci]).transposed())
+            MLX.eval(out)
+        }
+        return out + bias
+    }
+
+    private func convNeXtLow(_ x: SparseTensor, _ p: String, _ map: NeighborMap27) -> SparseTensor {
+        let featsPad = Self.padded(x.feats)
+        var parts = [MLXArray]()
+        for r in rowChunks(x.count) {
+            var h = Self.convRows(featsPad, w["\(p).conv.weight"]!, w["\(p).conv.bias"]!, map, r)
+            h = layerNorm32(h, weight: w["\(p).norm.weight"], bias: w["\(p).norm.bias"])
+            h = SparseOps.linear(h, w["\(p).mlp.0.weight"]!, w["\(p).mlp.0.bias"]!)
+            h = SparseOps.silu(h)
+            h = SparseOps.linear(h, w["\(p).mlp.2.weight"]!, w["\(p).mlp.2.bias"]!)
+            let o = h + x.feats[r.lowerBound ..< r.upperBound]
+            MLX.eval(o)
+            parts.append(o)
+        }
+        return x.replace(MLX.concatenated(parts, axis: 0))
+    }
+
+    private func upBlockLow(_ x: SparseTensor, _ p: String, ch: Int, out: Int, mapCur: NeighborMap27, guidedMask: MLXArray?)
+        -> (SparseTensor, NeighborMap27, MLXArray) {
+        let subdiv = guidedMask ?? SparseOps.linear(x.feats, w["\(p).to_subdiv.weight"]!, w["\(p).to_subdiv.bias"]!)
+        let mask = (subdiv .> 0).asType(.int32)
+        MLX.eval(subdiv, mask)
+        let topo = C2STopology(coords: x.coords, subdivLogits: subdiv)
+        let childRows = topo.rows.asArray(Int32.self)   // ascending: children grouped by parent, parents in order
+        let M = childRows.count
+        // conv1 on parent-row chunks, then each chunk's children through the non-affine norm2 + SiLU.
+        let hPad = Self.padded(SparseOps.silu(layerNorm32(x.feats, weight: w["\(p).norm1.weight"], bias: w["\(p).norm1.bias"])))
+        var parts = [MLXArray](); var c0 = 0
+        for r in rowChunks(x.count) {
+            var c1 = c0
+            while c1 < M && Int(childRows[c1]) < r.upperBound * 8 { c1 += 1 }
+            let h = Self.convRows(hPad, w["\(p).conv1.weight"]!, w["\(p).conv1.bias"]!, mapCur, r)   // [r, out*8]
+            let local = MLXArray(childRows[c0..<c1].map { $0 - Int32(r.lowerBound * 8) })
+            let a = SparseOps.silu(layerNorm32(h.reshaped([r.count * 8, out]).take(local, axis: 0)))
+            MLX.eval(a)
+            parts.append(a)
+            c0 = c1
+        }
+        let aPad = Self.padded(MLX.concatenated(parts, axis: 0))
+        parts.removeAll()
+        let xC = topo.apply(x.feats)                     // [M, ch/8]
+        let mapNew = NeighborMap27(topo.newCoords)
+        for q in rowChunks(M) {
+            let h2 = Self.convRows(aPad, w["\(p).conv2.weight"]!, w["\(p).conv2.bias"]!, mapNew, q)
+            let skip = SparseOps.repeatInterleave(xC[q.lowerBound ..< q.upperBound], out / (ch / 8))
+            let o = h2 + skip
+            MLX.eval(o)
+            parts.append(o)
+        }
+        return (SparseTensor(feats: MLX.concatenated(parts, axis: 0), coords: topo.newCoords), mapNew, mask)
+    }
+
+    /// Final non-affine LayerNorm + output linear, per row chunk in low-memory mode.
+    private func outputLayer(_ h: MLXArray) -> MLXArray {
+        let chunks = rowChunks(h.dim(0))
+        func one(_ x: MLXArray) -> MLXArray {
+            SparseOps.linear(layerNorm32(x, eps: 1e-5), w["output_layer.weight"]!, w["output_layer.bias"]!)
+        }
+        if chunks.count == 1 { return one(h) }
+        var parts = [MLXArray]()
+        for r in chunks { let o = one(h[r.lowerBound ..< r.upperBound]); MLX.eval(o); parts.append(o) }
+        return MLX.concatenated(parts, axis: 0)
     }
 
     /// Diagnostic: level-0 stages (coords unchanged) for parity localization.
@@ -162,15 +281,16 @@ public final class ShapeSlatDecoder {
             for j in 0..<lvl.n {
                 h = convNeXt(h, "blocks.\(i).\(j)", map)
                 MLX.eval(h.feats)
+                trace?("b\(i).\(j)", h.count)
             }
             if let out = lvl.up {
                 (h, map, _) = upBlock(h, "blocks.\(i).\(lvl.n)", ch: lvl.ch, out: out, mapCur: map, guidedMask: guidedMasks?[i])
                 MLX.eval(h.feats, h.coords)
+                if lowMemory { MLX.Memory.clearCache() }
+                trace?("up\(i)", h.count)
             }
         }
-        var o = layerNorm32(h.feats, eps: 1e-5)                             // final non-affine LN (F.layer_norm default eps)
-        o = SparseOps.linear(o, w["output_layer.weight"]!, w["output_layer.bias"]!)
-        return h.replace(o)
+        return h.replace(outputLayer(h.feats))   // final non-affine LN (F.layer_norm default eps 1e-5) + linear
     }
 
     /// Free-run decode that also returns the per-level subdivision masks it chose —
@@ -182,15 +302,16 @@ public final class ShapeSlatDecoder {
         for (i, lvl) in levels.enumerated() {
             for j in 0..<lvl.n {
                 h = convNeXt(h, "blocks.\(i).\(j)", map); MLX.eval(h.feats)
+                trace?("b\(i).\(j)", h.count)
             }
             if let out = lvl.up {
                 let (hh, mm, mask) = upBlock(h, "blocks.\(i).\(lvl.n)", ch: lvl.ch, out: out, mapCur: map)
                 h = hh; map = mm; subs.append(mask)
                 MLX.eval(h.feats, h.coords, mask)
+                if lowMemory { MLX.Memory.clearCache() }
+                trace?("up\(i)", h.count)
             }
         }
-        var o = layerNorm32(h.feats, eps: 1e-5)
-        o = SparseOps.linear(o, w["output_layer.weight"]!, w["output_layer.bias"]!)
-        return (h.replace(o), subs)
+        return (h.replace(outputLayer(h.feats)), subs)
     }
 }

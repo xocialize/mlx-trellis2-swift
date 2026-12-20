@@ -128,6 +128,9 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
     /// A Pixal3D lane with it is charged `Trellis2Footprint.pixal3dResidentCascadeBF16` (21 GB); stock lanes
     /// keep their fp32 charge.
     public var flowWeightsBF16: Bool?
+    /// Low-memory decode (`Trellis2Pipeline.lowMemoryDecode`, AB-R-1310): byte-identical output, lower
+    /// decoder peak. Opt-in; lane charges are unchanged by it.
+    public var lowMemoryDecode: Bool?
     /// The structure gate (AB-T-0754): a structure flatter than `structureGateThreshold` (min/max
     /// extent, default 0.1) is resampled with a derived seed, up to `structureGateRetries` times
     /// (default 7), before the SLat flows, instead of rendering a zero-thickness card. nil = on;
@@ -149,7 +152,7 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
         case quant, defaultMode, tierCeiling, maxAtlasSize, modelsRootDirectory, weightsRootOverride
         case steps, seed, texture, decimateFaces, yUpOutput, unwrapBackend, metricsPath
         case slatCfgAttention, texAttention, slatCfgInterval, slatCfgNegEvery, maxHRTokens
-        case additionalViewsScope, pixal3dWeightsDir, pixal3dOnly, pixal3dMultiView, flowWeightsBF16
+        case additionalViewsScope, pixal3dWeightsDir, pixal3dOnly, pixal3dMultiView, flowWeightsBF16, lowMemoryDecode
         case structureGate, structureGateThreshold, structureGateRetries
     }
 
@@ -177,6 +180,7 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
                 pixal3dOnly: Bool? = nil,
                 pixal3dMultiView: Bool? = nil,
                 flowWeightsBF16: Bool? = nil,
+                lowMemoryDecode: Bool? = nil,
                 structureGate: Bool? = nil,
                 structureGateThreshold: Double? = nil,
                 structureGateRetries: Int? = nil) {
@@ -204,6 +208,7 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
         self.pixal3dOnly = pixal3dOnly
         self.pixal3dMultiView = pixal3dMultiView
         self.flowWeightsBF16 = flowWeightsBF16
+        self.lowMemoryDecode = lowMemoryDecode
         self.structureGate = structureGate
         self.structureGateThreshold = structureGateThreshold
         self.structureGateRetries = structureGateRetries
@@ -656,6 +661,7 @@ public final class Trellis2Package: ModelPackage {
         let pixal3dOnly = configuration.pixal3dOnly ?? false
         pipeline = try Trellis2Pipeline(consolidatedDir: ckptDir, loadStockStructFlow: !pixal3dOnly)
         pipeline?.flowWeightsBF16 = configuration.flowWeightsBF16 ?? false
+        pipeline?.lowMemoryDecode = configuration.lowMemoryDecode ?? false
         // Pixal3D weights: pixal3dWeightsDir, the ModelStore copy of xocialize/pixal3d-mlx, else the stock dir
         pipeline?.pixal3dDir = configuration.pixal3dSnapshotDir(storeRoot: root, stockDir: dir)?.path
             ?? configuration.pixal3dWeightsDir?.path

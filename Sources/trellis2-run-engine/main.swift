@@ -26,6 +26,9 @@ import TRELLIS2
 //   EXTRA_VIEWS_SCOPE  all (default) / texture — `additionalViewsScope`: which stages the views condition
 //   STAGE_PEAKS=1  per-stage memory: MLX GPU peak and phys_footprint peak inside each pipeline stage, plus
 //                  MLX active memory at its end; printed as a table and written to <OUT_GLB>.stages.json
+//   DECODE_LOW_MEMORY=1  low-memory decode (Trellis2Configuration.lowMemoryDecode): byte-identical, lower peak
+//   DUMP_DECODER_INPUTS=<dir>  save each decoder's input (latent, coords, tex guide masks) as
+//                  <dir>/shape.safetensors and <dir>/tex.safetensors, for offline decoder work (decodeprobe)
 
 setvbuf(stdout, nil, _IONBF, 0)
 func gb(_ bytes: UInt64) -> String { String(format: "%.2f GB", Double(bytes) / 1e9) }
@@ -63,6 +66,16 @@ if stagePeaksOn {
                                   activeEnd: Double(Memory.activeMemory) / 1e9, cacheEnd: Double(Memory.cacheMemory) / 1e9,
                                   physPeak: max(stagePhys, now), physEnd: now, t: -stageT0.timeIntervalSinceNow))
         Memory.peakMemory = 0; stagePhys = now; stageT0 = Date()
+    }
+}
+
+if let dumpDir = ProcessInfo.processInfo.environment["DUMP_DECODER_INPUTS"] {
+    try? FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true)
+    Trellis2Pipeline.decoderInputHook = { name, x, masks in
+        var arrays: [String: MLXArray] = ["feats": x.feats, "coords": x.coords]
+        for (i, m) in (masks ?? []).enumerated() { arrays["mask\(i)"] = m }
+        do { try MLX.save(arrays: arrays, url: URL(fileURLWithPath: "\(dumpDir)/\(name).safetensors")) }
+        catch { print("DUMP_DECODER_INPUTS: \(name) failed: \(error)") }
     }
 }
 
@@ -175,6 +188,7 @@ do {
                                               pixal3dOnly: env["PIXAL3D_ONLY"] == "1" ? true : nil,
                                               pixal3dMultiView: env["PIXAL3D_MV"] == "1" ? true : nil,
                                               flowWeightsBF16: env["FLOW_WEIGHTS"] == "bf16" ? true : nil,
+                                              lowMemoryDecode: env["DECODE_LOW_MEMORY"] == "1" ? true : nil,
                                               structureGate: env["STRUCTURE_GATE"]?.lowercased() == "off" ? false : nil,
                                               structureGateThreshold: env["STRUCTURE_GATE_THRESHOLD"].flatMap(Double.init),
                                               structureGateRetries: env["STRUCTURE_GATE_RETRIES"].flatMap(Int.init)),

@@ -28,6 +28,11 @@ public final class Trellis2Pipeline {
     /// tex_decode, meshbake, end.
     nonisolated(unsafe) public static var stageHook: ((String) -> Void)?
 
+    /// Called with each decoder's exact input just before it runs: ("shape", latent, nil) and
+    /// ("tex", latent, the shape decoder's subdivision masks). For offline decoder work
+    /// (`trellis2-run-engine` with `DUMP_DECODER_INPUTS=<dir>`, read by `decodeprobe`). Nil by default.
+    nonisolated(unsafe) public static var decoderInputHook: ((String, SparseTensor, [MLXArray]?) -> Void)?
+
     /// The four SLat flow DiTs, keyed by stage×resolution. Lazily loaded (see `flow(_:)`).
     public enum FlowKind: String, CaseIterable, Sendable {
         case shape512, shape1024, tex512, tex1024
@@ -41,6 +46,13 @@ public final class Trellis2Pipeline {
     /// Keep SLat / SS flow weights in their stored bf16 when loading (instead of fp32): same results
     /// (exact promotion inside each fp32 matmul), about half the flow residency. Set before flows load.
     public var flowWeightsBF16 = false
+    /// Low-memory decode (AB-R-1310): the shape and tex decoders materialize each sparse conv per kernel
+    /// offset (`ShapeSlatDecoder.lowMemory`). Same kernels, shapes and order, so the same bytes; the
+    /// decoders set the run's memory peak, so this lowers it. Opt-in.
+    public var lowMemoryDecode: Bool {
+        get { shapeDec.lowMemory }
+        set { shapeDec.lowMemory = newValue; texDec.lowMemory = newValue }
+    }
     var pixal3dFlows: [Pixal3DFlowKind: SLatFlowModel] = [:]
     var pixal3dSS: (multiView: Bool, model: SparseStructureFlowModel)?
     var nafCache: NAF?
@@ -331,6 +343,7 @@ public final class Trellis2Pipeline {
         //    (sampler emits normalized; decoder expects std·x+mean).
         t = Date()
         let shapeSlatDenorm = shapeSlat * shapeStd + shapeMean
+        Self.decoderInputHook?("shape", SparseTensor(feats: shapeSlatDenorm, coords: hrCoords), nil)
         let (shapeOut, subs) = shapeDec.decodeCapturingSubs(SparseTensor(feats: shapeSlatDenorm, coords: hrCoords))
         MLX.eval(shapeOut.feats, shapeOut.coords)
         metrics.shapeDecodeS = -t.timeIntervalSinceNow
@@ -358,6 +371,7 @@ public final class Trellis2Pipeline {
             log("  [4] tex SLat sampled (\(String(format: "%.1f", metrics.texSlatS ?? 0))s)")
             t = Date()
             let texSlatDenorm = texSlat * texStd + texMean
+            Self.decoderInputHook?("tex", SparseTensor(feats: texSlatDenorm, coords: hrCoords), subs)
             let texOut = texDec(SparseTensor(feats: texSlatDenorm, coords: hrCoords), guidedMasks: subs)
             baseColor = MLX.clip(texOut.feats[0..., 0..<3] * 0.5 + 0.5, min: 0, max: 1)
             MLX.eval(baseColor)

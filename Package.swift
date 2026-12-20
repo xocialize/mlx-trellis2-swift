@@ -147,6 +147,10 @@ let package = Package(
         .executableTarget(name: "simplifystress", dependencies: [
             "MLXMesh", .product(name: "MLX", package: "mlx-swift"),
         ], swiftSettings: [.interoperabilityMode(.Cxx)]),
+        // AB-R-1310: decoder memory per block and byte parity of the low-memory decode, offline.
+        .executableTarget(name: "decodeprobe", dependencies: [
+            "TRELLIS2", .product(name: "MLX", package: "mlx-swift"),
+        ], swiftSettings: [.interoperabilityMode(.Cxx)]),
         // AB-T-0758: the hard-ceiling simplify's stage and damage per target on a real generated mesh.
         .executableTarget(name: "simplifyprobe", dependencies: [
             "MLXMesh", .product(name: "MLX", package: "mlx-swift"),

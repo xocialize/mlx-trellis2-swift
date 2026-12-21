@@ -129,7 +129,9 @@ public struct Trellis2Configuration: PackageConfiguration, ModelStorable, QuantC
     /// keep their fp32 charge.
     public var flowWeightsBF16: Bool?
     /// Low-memory decode (`Trellis2Pipeline.lowMemoryDecode`, AB-R-1310): byte-identical output, lower
-    /// decoder peak. Opt-in; lane charges are unchanged by it.
+    /// decoder peak. Opt-in. A cascade lane with it is charged `Trellis2Footprint`'s low-memory figures
+    /// (stock res1024 / res1536 61 GB; Pixal3D res1536 63 GB, 52 GB with bf16 flows); Pixal3D res1024
+    /// and res512 keep their charges.
     public var lowMemoryDecode: Bool?
     /// The structure gate (AB-T-0754): a structure flatter than `structureGateThreshold` (min/max
     /// extent, default 0.1) is resampled with a derived seed, up to `structureGateRetries` times
@@ -354,6 +356,36 @@ public enum Trellis2Footprint {
         return UInt64(bytes.rounded(.up))
     }
 
+    // MARK: Low-memory decode lanes (v0.22.1 and v0.19.2, AB-R-1310) — measured 2026-12-20
+    // Release, M5 Max 128 GB, mlx-swift 0.33.2 + mlx-engine-swift 0.83.0 (gaea-plugin-trellis2's pins),
+    // trellis2-run-engine, lowMemoryDecode on, fp32 flows, MATTING=off, the worst request a Gaea cascade lane
+    // takes: atlas 4096, pbrMaps, normal and AO maps. With the decoders chunked, the bake is the peak.
+    //   lane       asset  HR tokens (res)   peak phys   post-run resident
+    //   stock 1024 dress  22,257 (1024)      51.16 GB    35.29 GB
+    //   stock 1024 hair   23,421 (1024)      51.74 GB    35.04 GB
+    //   stock 1536 shoes  27,454 (1536)      53.37 GB    34.80 GB   (53.69 / 35.64 at 2M faces → 1.52M)
+    //   stock 1536 dress  28,897 (1152)      51.90 GB    34.42 GB
+    //   pix   1536 hair   28,912 (1536)      53.04 GB    36.15 GB
+    //   pix   1536 shoes  26,184 (1280)      53.71 GB    36.10 GB
+    //   pix   1536 skirt  30,923 (1536)      56.02 GB    36.77 GB   (76.94 GB with the option off)
+    //   pix   1536 skirt bf16 flows          45.27 GB    25.13 GB
+    // Charge = 1.05 × the largest (resident + activation × bound / tokens) over the runs, + 0.6 GB for the
+    // face budget's maximum (+0.53 GB measured on Pixal3D res1024), + 0.9 GB BiRefNet on the stock lanes:
+    // stock res1024 60.1, res1536 60.9 → 61 GB; Pixal3D res1536 61.7 → 63 GB (resident 37 + 26); bf16 flows
+    // 10.75 GB less (P4 pair) → 52 GB (26 + 26). The 4096 maps leave ~4.4 GB resident after a run (31.72 GB
+    // at a 1024 atlas without maps), so the resident figures are measured ones, above the plain-decode ones.
+    // Pixal3D res1024 keeps its charge: its only case sat at 53 % of the token bound.
+    public static let residentCascadeLowMemory: UInt64 = 36_000_000_000
+    public static let cascadeActivationLowMemory: UInt64 = 25_000_000_000
+    public static let pixal3dResidentCascadeLowMemory: UInt64 = 37_000_000_000
+    public static let pixal3dResidentCascadeLowMemoryBF16: UInt64 = 26_000_000_000
+    public static let pixal3dCascadeActivationLowMemory: UInt64 = 26_000_000_000
+    /// A low-memory activation for at most `tokens` HR tokens: flat to `measuredTokenCeiling` (every
+    /// measured case sits under it and was scaled up to it), the conservative 1.55 MB/token beyond.
+    public static func lowMemoryActivation(_ base: UInt64, tokens: Int) -> UInt64 {
+        base + UInt64((activationPerHRTokenBeyond * Double(max(0, tokens - measuredTokenCeiling))).rounded(.up))
+    }
+
     /// The manifest's footprint: the larger res1536 lane, stock or Pixal3D.
     public static var worstLane: QuantFootprint {
         let t = Trellis2Tier.res1536.hrTokenCeiling ?? 49_152
@@ -376,13 +408,26 @@ extension Trellis2Configuration: FootprintConfigured {
     /// Per-tier charging, keyed on `chargedTier` (the lane's `tierCeiling`, else `defaultMode`).
     /// Without a `tierCeiling` a request above the configured tier is not re-charged; with one it is
     /// refused, so a lane's charge holds. Numbers: `Trellis2Footprint`.
+    /// A lane charged the low-memory figures: `lowMemoryDecode` on a cascade tier, except Pixal3D res1024.
+    var lowMemoryCharged: Bool {
+        (lowMemoryDecode ?? false) && chargedTier.isCascade && !(isPixal3DLane && chargedTier == .res1024)
+    }
     public var residentBytesHint: UInt64? {
+        if lowMemoryCharged {
+            guard isPixal3DLane else { return Trellis2Footprint.residentCascadeLowMemory }
+            return (flowWeightsBF16 ?? false) ? Trellis2Footprint.pixal3dResidentCascadeLowMemoryBF16
+                                              : Trellis2Footprint.pixal3dResidentCascadeLowMemory
+        }
         if isPixal3DLane && chargedTier.isCascade {
             return (flowWeightsBF16 ?? false) ? Trellis2Footprint.pixal3dResidentCascadeBF16 : Trellis2Footprint.pixal3dResidentCascade
         }
         return chargedTier.isCascade ? Trellis2Footprint.residentCascade : Trellis2Footprint.residentRes512
     }
     public var peakActivationBytesHint: UInt64? {
+        if lowMemoryCharged, let tokens = hrTokenBound {
+            return Trellis2Footprint.lowMemoryActivation(isPixal3DLane ? Trellis2Footprint.pixal3dCascadeActivationLowMemory
+                                                                       : Trellis2Footprint.cascadeActivationLowMemory, tokens: tokens)
+        }
         if isPixal3DLane, let tokens = hrTokenBound { return Trellis2Footprint.pixal3dCascadeActivation(tokens: tokens) }
         guard let tokens = hrTokenBound else { return Trellis2Footprint.activationRes512(maxAtlasSize: maxAtlasSize) }
         return Trellis2Footprint.cascadeActivation(tokens: tokens)

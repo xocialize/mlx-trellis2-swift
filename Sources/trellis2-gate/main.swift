@@ -244,6 +244,27 @@ let roaming = Trellis2Configuration(defaultMode: ImageTo3DContract.res512)
 check("no tierCeiling = the pre-0.11 behaviour (charged for defaultMode)",
       roaming.residentBytesHint == Trellis2Configuration.lane(ImageTo3DContract.res512).residentBytesHint)
 
+// Low-memory decode lanes (v0.22.1, v0.19.2; AB-R-1310): their own measured charges; Pixal3D res1024 and res512 unchanged.
+func laneTotal(_ c: Trellis2Configuration) -> UInt64 { (c.residentBytesHint ?? 0) + (c.peakActivationBytesHint ?? 0) }
+func lowMem(_ c: Trellis2Configuration, bf16: Bool = false) -> Trellis2Configuration {
+    var c = c; c.lowMemoryDecode = true; if bf16 { c.flowWeightsBF16 = true }; return c
+}
+for (name, config, total) in [
+    ("stock res1024", lowMem(.lane(ImageTo3DContract.res1024)), 61_000_000_000 as UInt64),
+    ("stock res1536", lowMem(.lane(ImageTo3DContract.res1536)), 61_000_000_000),
+    ("Pixal3D res1536", lowMem(.pixal3dLane(ImageTo3DContract.res1536)), 63_000_000_000),
+    ("Pixal3D res1536 bf16 flows", lowMem(.pixal3dLane(ImageTo3DContract.res1536), bf16: true), 52_000_000_000),
+] {
+    let fit = FootprintConformance.check(manifest: manifest, configuration: config)
+    check("low-memory \(name) lane = \(total / 1_000_000_000) GB", fit.passed && laneTotal(config) == total,
+          String(format: "%.2f GB; %@", Double(laneTotal(config)) / 1e9, fit.summary))
+}
+check("low-memory leaves res512 and Pixal3D res1024 charges as they were",
+      laneTotal(lowMem(.lane(ImageTo3DContract.res512))) == laneTotal(.lane(ImageTo3DContract.res512))
+      && laneTotal(lowMem(.pixal3dLane(ImageTo3DContract.res1024))) == laneTotal(.pixal3dLane(ImageTo3DContract.res1024))
+      && laneTotal(lowMem(.pixal3dLane(ImageTo3DContract.res1024), bf16: true))
+         == laneTotal({ var c = Trellis2Configuration.pixal3dLane(ImageTo3DContract.res1024); c.flowWeightsBF16 = true; return c }()))
+
 // Pixal3D lanes (AB-T-0485 P3): one per tier, measured footprints, a backer of the same capability.
 var pixTotals: [UInt64] = []
 for tier in [ImageTo3DContract.res1024, ImageTo3DContract.res1536] {

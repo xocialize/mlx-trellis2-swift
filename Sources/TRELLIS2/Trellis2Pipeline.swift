@@ -244,7 +244,8 @@ public final class Trellis2Pipeline {
         //    before any SLat work; `runSeed` is then the seed of the whole run.
         TRELLIS2Config.sdpaCastDtype = nil   // SS: fp32 SDPA, unconditionally
         let structFlowModel = try structFlow()
-        let ss = StructureGate.run(gate: structureGate, seed: seed, metrics: &metrics, log: log) { s in
+        let denoiseStages = 2 + (tier.isCascade ? 1 : 0) + (texture ? 1 : 0)
+        let ss = try Trellis2Progress.denoise(stage: 1, of: denoiseStages, steps: steps) { try StructureGate.run(gate: structureGate, seed: seed, metrics: &metrics, log: log) { s in
             var t = Date()
             let noise = s == seed ? ssNoise : SSGrid.noise(resolution: ssNoise.dim(2), channels: ssNoise.dim(1), seed: s)
             let zs = FlowEulerSampler.sampleSS(model: structFlowModel, noise: noise, cond: cond, negCond: negCond, phases: ssPhases,
@@ -254,7 +255,7 @@ public final class Trellis2Pipeline {
             t = Date()
             let coords = ssDec.coords(ssDec(zs), resolution: 32); MLX.eval(coords)
             return (zs, coords, sampleS, -t.timeIntervalSinceNow)     // [1b] SS decoder → coords
-        }
+        } }
         let coords = ss.coords, runSeed = ss.seed
         Self.stageHook?("ss")
         var t = Date()
@@ -264,11 +265,12 @@ public final class Trellis2Pipeline {
         //    flow IS the final pass. Cascade: the 512 flow is the LR pass, conditioned like res512.
         TRELLIS2Config.sdpaCastDtype = slatCfgSDPA.castDtype
         t = Date(); MLXRandom.seed(runSeed)
-        var shapeSlat = FlowEulerSampler.sampleSLat(
-            model: try flow(.shape512), noiseFeats: MLXRandom.normal([coords.dim(0), 32]), coords: coords,
+        let shape512 = try flow(.shape512)
+        var shapeSlat = Trellis2Progress.denoise(stage: 2, of: denoiseStages, steps: steps) { FlowEulerSampler.sampleSLat(
+            model: shape512, noiseFeats: MLXRandom.normal([coords.dim(0), 32]), coords: coords,
             cond: cond, negCond: negCond,
             steps: steps, guidanceStrength: 7.5, guidanceRescale: 0.5, guidanceInterval: cfgInterval,
-            rescaleT: 3.0, negEvery: slatNegEvery)
+            rescaleT: 3.0, negEvery: slatNegEvery) }
         MLX.eval(shapeSlat)
         metrics.shapeSlatS = -t.timeIntervalSinceNow
         metrics.shapeTokens = coords.dim(0)
@@ -283,6 +285,7 @@ public final class Trellis2Pipeline {
         var hrCoords = coords
         var hrResolution = tier.targetResolution
         if tier.isCascade {
+            Trellis2Progress.report("upsample")
             t = Date()
             let lrDenorm = shapeSlat * shapeStd + shapeMean
             let upCoords = shapeDec(SparseTensor(feats: lrDenorm, coords: coords)).coords
@@ -325,11 +328,12 @@ public final class Trellis2Pipeline {
             log("  [2b] upsample \(upCoords.dim(0)) → re-quantized \(hrCoords.dim(0)) tokens @\(hrResolution/16)³ (\(String(format: "%.1f", -t.timeIntervalSinceNow))s)")
 
             t = Date(); MLXRandom.seed(runSeed &+ 2)
-            shapeSlat = FlowEulerSampler.sampleSLat(
-                model: try flow(.shape1024), noiseFeats: MLXRandom.normal([hrCoords.dim(0), 32]), coords: hrCoords,
+            let shape1024 = try flow(.shape1024)
+            shapeSlat = Trellis2Progress.denoise(stage: 3, of: denoiseStages, steps: steps) { FlowEulerSampler.sampleSLat(
+                model: shape1024, noiseFeats: MLXRandom.normal([hrCoords.dim(0), 32]), coords: hrCoords,
                 cond: cond1024, negCond: negCond1024,
                 steps: steps, guidanceStrength: 7.5, guidanceRescale: 0.5, guidanceInterval: cfgInterval,
-                rescaleT: 3.0, negEvery: slatNegEvery)
+                rescaleT: 3.0, negEvery: slatNegEvery) }
             MLX.eval(shapeSlat)
             metrics.shapeSlatHrS = -t.timeIntervalSinceNow
             Self.stageHook?("shape_hr")
@@ -341,6 +345,7 @@ public final class Trellis2Pipeline {
 
         // 3) shape decode → 7-ch dual-grid + subdivision masks. Denormalize the latent
         //    (sampler emits normalized; decoder expects std·x+mean).
+        Trellis2Progress.report("decode", stage: 1, totalStages: texture ? 2 : 1)
         t = Date()
         let shapeSlatDenorm = shapeSlat * shapeStd + shapeMean
         Self.decoderInputHook?("shape", SparseTensor(feats: shapeSlatDenorm, coords: hrCoords), nil)
@@ -359,16 +364,18 @@ public final class Trellis2Pipeline {
         var metallicRoughness: MLXArray? = nil   // [N,2] metallic, roughness — only when pbrMaps
         if texture {
             t = Date(); MLXRandom.seed(runSeed &+ 1)
-            let texSlat = FlowEulerSampler.sampleSLat(
-                model: try flow(tier.isCascade ? .tex1024 : .tex512),
+            let texFlow = try flow(tier.isCascade ? .tex1024 : .tex512)
+            let texSlat = Trellis2Progress.denoise(stage: denoiseStages, of: denoiseStages, steps: steps) { FlowEulerSampler.sampleSLat(
+                model: texFlow,
                 noiseFeats: MLXRandom.normal([hrCoords.dim(0), 32]), coords: hrCoords,
                 cond: texCond ?? (tier.isCascade ? cond1024 : cond),
                 negCond: texNegCond ?? (tier.isCascade ? negCond1024 : negCond),
-                concatCond: shapeSlat, steps: steps, guidanceStrength: 1.0, guidanceRescale: 0.0, guidanceInterval: (0.6, 0.9), rescaleT: 3.0)
+                concatCond: shapeSlat, steps: steps, guidanceStrength: 1.0, guidanceRescale: 0.0, guidanceInterval: (0.6, 0.9), rescaleT: 3.0) }
             MLX.eval(texSlat)
             metrics.texSlatS = -t.timeIntervalSinceNow
             Self.stageHook?("tex_flow")
             log("  [4] tex SLat sampled (\(String(format: "%.1f", metrics.texSlatS ?? 0))s)")
+            Trellis2Progress.report("decode", stage: 2, totalStages: 2)
             t = Date()
             let texSlatDenorm = texSlat * texStd + texMean
             Self.decoderInputHook?("tex", SparseTensor(feats: texSlatDenorm, coords: hrCoords), subs)
@@ -389,6 +396,7 @@ public final class Trellis2Pipeline {
         }
 
         // 6) mesh + texture bake → clean mesh, at the tier's (possibly backed-off) resolution.
+        Trellis2Progress.report("postprocess")
         t = Date()
         let remesh = remeshRes ?? (hrResolution >= 1536 ? 384 : 256)
         let (bakedInit, bakeMetrics) = try MeshBake.run(shapeFeats: shapeOut.feats, coords: shapeOut.coords, texBaseColor: baseColor,

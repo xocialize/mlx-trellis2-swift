@@ -24,6 +24,7 @@ import TRELLIS2
 //   HR_RES       512 (default) / 1024 / 1536
 //   EXTRA_VIEWS  comma-separated PNG/JPEG paths passed as `additionalViews` (multi-view conditioning)
 //   EXTRA_VIEWS_SCOPE  all (default) / texture — `additionalViewsScope`: which stages the views condition
+//   PROGRESS=1     bind a RunProgress sink, as Gaea's plugin kit does, and print each report.
 //   STAGE_PEAKS=1  per-stage memory: MLX GPU peak and phys_footprint peak inside each pipeline stage, plus
 //                  MLX active memory at its end; printed as a table and written to <OUT_GLB>.stages.json
 //   DECODE_LOW_MEMORY=1  low-memory decode (Trellis2Configuration.lowMemoryDecode): byte-identical, lower peak
@@ -212,7 +213,14 @@ do {
                                    metaData: metaData)
 
     let tRun = Date()
-    let response = try await engine.run(request, package: pkgID)
+    // PROGRESS=1: bind a RunProgress sink (what Gaea's plugin kit does) and print every report with its time.
+    let progressStart = Date()
+    let response = ProcessInfo.processInfo.environment["PROGRESS"] == "1"
+        ? try await RunProgress.$sink.withValue({ r in
+            let parts = [r.stage.map { "stage \($0)/\(r.totalStages ?? 0)" }, r.step.map { "step \($0)/\(r.totalSteps ?? 0)" }].compactMap { $0 }
+            print(String(format: "[progress] %7.1fs ", -progressStart.timeIntervalSinceNow) + r.phase.rawValue + (parts.isEmpty ? "" : " " + parts.joined(separator: " ")))
+        }) { try await engine.run(request, package: pkgID) }
+        : try await engine.run(request, package: pkgID)
     guard let resp = response as? ImageTo3DResponse else { fatalError("unexpected response \(type(of: response))") }
     try resp.mesh.data.write(to: URL(fileURLWithPath: outGLB))
     if let cam = resp.camera {

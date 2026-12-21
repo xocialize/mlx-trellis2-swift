@@ -70,6 +70,7 @@ public enum FlowEulerSampler {
             }
             x = x - (t - tPrev) * v
             MLX.eval(x)
+            Trellis2Progress.step(i + 1, of: steps)
         }
         return x
     }

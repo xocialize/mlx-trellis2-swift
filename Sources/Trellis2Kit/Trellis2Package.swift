@@ -728,7 +728,22 @@ public final class Trellis2Package: ModelPackage {
 
     // MARK: run
 
+    /// Reports run progress (contract `RunProgress`): `encode` while the picture is prepared and encoded,
+    /// then `denoise` per flow step (stage k of n), `upsample`, `decode` (stage 1 shape, 2 texture) and
+    /// `postprocess` (the bake), from `Trellis2Progress` inside the pipeline. No-op when no sink is bound;
+    /// no output changes.
     public func run(_ request: any CapabilityRequest) async throws -> any CapabilityResponse {
+        guard RunProgress.sink != nil else { return try await runUnreported(request) }
+        RunProgress.report(.encode)
+        return try await Trellis2Progress.$sink.withValue({ report in
+            RunProgress.report(RunPhase(rawValue: report.phase), step: report.step, totalSteps: report.totalSteps,
+                               stage: report.stage, totalStages: report.totalStages)
+        }) {
+            try await runUnreported(request)
+        }
+    }
+
+    private func runUnreported(_ request: any CapabilityRequest) async throws -> any CapabilityResponse {
         // CAN gate: the entry checkpoint is the FIRST act of run() — before capability validation and
         // the notLoaded guard — so a pre-cancelled run refuses before weights.
         try Task.checkCancellation()

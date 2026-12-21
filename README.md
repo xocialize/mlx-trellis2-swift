@@ -751,6 +751,27 @@ Chamfer is the mean nearest-vertex distance, as a fraction of the mesh's width (
 So render the sheet through a 20° camera and send `fovX` 20. That matches the camera Pixal3D was
 proven at. If the sheet stays orthographic, declaring 20° still beats declaring 2°. One seed per run.
 
+## Run progress (v0.19.3 and v0.22.2)
+
+`Trellis2Package.run` reports progress to the engine's `RunProgress` sink, so a host that binds one (Gaea's
+plugin kit does) can show where a run is instead of one long "generating". The phases are the engine's
+canonical names:
+
+| Phase | When | Counts |
+|---|---|---|
+| `encode` | the picture is matted, prepared and encoded | — |
+| `denoise` | each flow pass: structure, shape (LR and HR on the cascades), texture | stage k of n (3 on res512, 4 on a cascade, one less without texture); step 0–12 after each sampler step |
+| `upsample` | the cascade's decoder upsample and re-quantize | — |
+| `decode` | shape decode (stage 1), texture decode (stage 2) | stage |
+| `postprocess` | the mesh bake | — |
+
+Stock and Pixal3D runs report the same way. With no sink bound (the CLI tools) every report is a no-op, and a
+report never reads the arrays: stock hair res1024 and Pixal3D shoes res1024 with a sink bound gave GLBs
+byte-identical to the same runs without one (plugin pins: mlx-swift 0.33.2, engine 0.83.0). On the Pixal3D
+shoes run the reports came at 0.0 s (encode) and then every 1–9 s through the flows; the longest silences
+are the bake (about 70 s at 1024) and the decodes (about 20 s each). `trellis2-run-engine` with `PROGRESS=1`
+binds a sink and prints each report with its time.
+
 ## Engine and mlx-swift pins
 
 From v0.15.0 the package needs mlx-engine-swift `from: "0.79.0"` (contract 1.64.0: typed imageTo3D cameras,

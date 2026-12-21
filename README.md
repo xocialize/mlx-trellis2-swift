@@ -413,6 +413,28 @@ GB, default → `lowMemoryDecode`:
 - Off by default. Lane charges are unchanged, and the stock fp32-flow lanes are unmeasured with it.
   `TexturingPipeline`'s tex decoder does not take the option.
 
+**Low-memory lane charges (v0.19.2, backport of v0.22.0's decode; AB-R-1310).** A cascade lane with
+`lowMemoryDecode` is charged its own measured figures. They were measured on gaea-plugin-trellis2's pins
+(mlx-swift 0.33.2, mlx-engine-swift 0.83.0) at the worst request a Gaea cascade lane takes: atlas 4096,
+`pbrMaps`, normal and AO maps. With the decoders chunked, the bake sets the peak there, so the saving is smaller
+than the decoders alone suggest.
+
+| lane | peaks measured (GB) | old charge | low-memory charge |
+|---|---|---|---|
+| stock res1024 | 51.16, 51.74 | 69 | **61** (36 + 25) |
+| stock res1536 | 53.37, 51.90, 53.69 at the face maximum | 72 | **61** (36 + 25) |
+| Pixal3D res1536 | 53.04, 53.71, 56.02 (76.94 with the option off) | 75 | **63** (37 + 26) |
+| Pixal3D res1536, bf16 flows | 45.27 | 64 | **52** (26 + 26) |
+| Pixal3D res1024 | 52.15 (52.88 off), one case at 53 % of the token bound | 70 / 59 | unchanged |
+| res512 | not chunked (the bake is its peak) | 34–48 | unchanged |
+
+Each charge is 1.05 × the largest of (post-run resident + activation scaled linearly to the lane's token
+bound), plus 0.6 GB for the face budget's maximum and, on stock lanes, 0.9 GB for BiRefNet. The 4096 maps leave
+about 4.4 GB resident after a run (31.72 GB at a 1024 atlas without maps), so the resident figures are higher
+than the plain lanes' 31 / 32 GB. The Pixal3D res1536 skirt at 76.94 GB with the option off is above that lane's
+plain charge (75 GB, 76.2 in Gaea with BiRefNet); the low-memory lane covers it. Byte identity on and off was
+rechecked on these pins on the Pixal3D path at 15,281 and 30,923 HR tokens.
+
 **A host that schedules against one memory budget registers one lane per tier**,
 `Trellis2Configuration.lane(ImageTo3DContract.res1024)` and so on:
 - A lane sets `defaultMode` and `tierCeiling` to its tier.
